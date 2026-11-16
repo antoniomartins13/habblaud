@@ -44,7 +44,7 @@ do meio (0.**3**.0).
 
 ### Corrigido
 
-- **Mensagens ao agy pelo escritório chegam de novo.** As rotas `/api/antigravity/bridge/poll` e `/ack` davam 404 (e agora só atendem pela porta local). A entrega vai só para o pane do tmux do agy interativo daquela conversa (achado pelo processo, como no Encerrar), sem cair em outra sessão do tmux por pasta. Fase headless do runner não recebe mensagem e a falha diz isso.
+- **Mensagens ao agy pelo escritório chegam de novo.** As rotas `/api/antigravity/bridge/poll` e `/ack` davam 404 (e agora só atendem pela porta local). A entrega vai só para o pane do tmux do agy interativo daquela conversa (achado pelo processo, como no Encerrar), sem cair em outra sessão do tmux por pasta. A caixa de mensagem aparece para o agy interativo; fase headless do runner não recebe mensagem (sem caixa, e a entrega falha dizendo isso).
 - Encerrar uma sessão do agy não cai mais em "a única sessão tmux do agy": antes, um pedido para uma conversa podia matar outra.
 - O pedido de permissão de uma fase do runner do pipeline (sessão com `PIPELINE_PHASE`) não vai mais para o escritório: o runner roda sem ninguém responder, e o pedido parava a fase esperando um clique.
 - Os botões Aprovar/Recuperar/Concluir mandam a linha sempre para o console do pipeline (sessão "Console do pipeline"), e não para a sessão do Claude mais recente nem para a coordenadora da sala. Com o console fora do ar, vale a regra anterior.

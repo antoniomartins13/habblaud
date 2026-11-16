@@ -44,6 +44,7 @@ describe('findTmuxTarget', () => {
 
 describe('rotas /api/antigravity/bridge', () => {
   let close: (() => Promise<void>) | undefined;
+  const late: { office?: Office } = {};
   afterEach(async () => {
     await close?.();
     close = undefined;
@@ -51,7 +52,7 @@ describe('rotas /api/antigravity/bridge', () => {
 
   async function serve() {
     const tmp = tempDir();
-    const late: { registry?: MessageRegistry } = {};
+    const reg: { registry?: MessageRegistry } = {};
     const office = new Office({
       names: new NameStore(null),
       version: 't',
@@ -59,11 +60,12 @@ describe('rotas /api/antigravity/bridge', () => {
       accounts: () => [],
       sources: () => [],
       accountName: () => undefined,
-      messages: () => late.registry?.reachable() ?? new Set(),
+      messages: () => reg.registry?.reachable() ?? new Set(),
     });
+    late.office = office;
     const hub = new Hub(office, { throttleMs: 10 });
     const registry = new MessageRegistry({ office });
-    late.registry = registry;
+    reg.registry = registry;
     const accounts = new AccountsService({ dirs: [], home: tmp.dir, env: {}, onChange: () => {} });
     const api = createApiHandler({ office, hub, accounts, sources: () => [], version: 't', inDocker: false, terminal: true, messages: createMessageRoutes(registry) });
     const guard = createRequestGuard({ allowedHosts: new Set(['habblaud.lan']) });
@@ -96,6 +98,14 @@ describe('rotas /api/antigravity/bridge', () => {
     const ack = await request(base, '/api/antigravity/bridge/ack', { method: 'POST', body: { results: [{ id, ok: true }] } });
     expect(ack.json).toEqual({ ok: true });
     expect(((await request(base, `/api/messages/${id}`)).json as { status: string }).status).toBe('delivered');
+  });
+
+  it('snapshot: agy interativo recebe mensagem; fase do runner (headless) não', async () => {
+    const base = await serve();
+    const snap = async () => ((await request(base, '/api/snapshot')).json as { agents: Array<{ id: string; canMessage?: boolean }> }).agents.find((a) => a.id === A);
+    expect((await snap())?.canMessage).toBe(true);
+    late.office!.setPipelinePhase(A, 'dev');
+    expect((await snap())?.canMessage).toBeFalsy();
   });
 
   it('405 fora do POST e 403 com Host que não é local', async () => {

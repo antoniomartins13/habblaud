@@ -270,6 +270,7 @@ export class MessageRegistry {
     for (const id of this.seen.keys()) if (this.canMessage(id)) out.add(id);
     for (const id of this.ocSeen.keys()) if (this.canMessage(id)) out.add(id);
     if (this.codexAvailable()) for (const a of this.opts.office.list()) if (a.provider === 'codex' && a.kind === 'main' && present(a)) out.add(a.id);
+    for (const a of this.opts.office.list()) if (a.provider === 'antigravity' && this.canMessage(a.id)) out.add(a.id);
     return out;
   }
 
@@ -277,7 +278,8 @@ export class MessageRegistry {
     const a = this.opts.office.get(agentId);
     if (a?.provider === 'codex') return this.codexAvailable() && present(a) && a.kind === 'main';
     if (a?.provider === 'opencode') return this.opencodeRecent(agentId) && present(a) && a.kind === 'main';
-    if (a?.provider === 'antigravity') return present(a) && a.kind === 'main';
+    // agy: entrega pelo tmux do auxiliar do host; fase do runner (headless, pipelinePhase) não tem onde receber.
+    if (a?.provider === 'antigravity') return present(a) && a.kind === 'main' && !a.pipelinePhase;
     const at = this.seen.get(agentId);
     if (at === undefined || this.now() - at >= this.presenceMs) return false;
     return present(a) && a.kind === 'main';
