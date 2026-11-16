@@ -25,7 +25,9 @@ import {
 } from './composer-model';
 import type { UiContext } from './context';
 import { DictationButton, dictationAvailable, insertDictation } from './dictation';
-import { h, setAttr, setHidden, setText, setTitle } from './dom';
+import { h, iconButton, setAttr, setHidden, setText, setTitle } from './dom';
+import { ICONS } from './icons';
+import { fileToBase64, MAX_FILE_BYTES, MAX_FILES } from './spawn';
 import { access } from '../net/access';
 import { tr } from '../../../shared/i18n';
 
@@ -65,6 +67,11 @@ export class MessageComposer {
   /** Rascunho que recebe o ditado em andamento (o agente pode mudar enquanto o Mac transcreve). */
   private dictKey = '';
   private canDictate = false;
+  /** Anexos esperando o envio, por agente (imagem colada com Ctrl+V ou escolhida no clipe). */
+  private files = new Map<string, File[]>();
+  private fileInput: HTMLInputElement;
+  private attachBtn: HTMLButtonElement;
+  private fileList: HTMLElement;
 
   constructor(
     private ctx: UiContext,
@@ -83,6 +90,13 @@ export class MessageComposer {
     });
     this.box.addEventListener('focus', () => this.resize());
     this.box.addEventListener('keydown', (e) => this.onKey(e));
+    // Ctrl+V com imagem (print da tela, imagem copiada): vira anexo; texto colado segue normal.
+    this.box.addEventListener('paste', (e) => {
+      const pasted = [...(e.clipboardData?.items ?? [])].filter((i) => i.kind === 'file').map((i) => i.getAsFile()).filter((f): f is File => !!f);
+      if (!pasted.length || this.attachBtn.hidden) return;
+      if (!e.clipboardData?.getData('text/plain')) e.preventDefault();
+      this.addFiles(pasted.map((f, i) => (f.name && f.name !== 'image.png' ? f : new File([f], pastedName(f.type, i), { type: f.type }))));
+    });
     this.sendBtn = h(
       'button',
       {
@@ -104,7 +118,15 @@ export class MessageComposer {
     setHidden(this.dictate.el, true);
     this.row = h('div', { class: `ui-msg__row${term ? ' ui-term__prompt ui-term__prompt--mic' : ''}` });
     if (term) this.row.append(h('span', { class: 'ui-term__caret', text: '>', attrs: { 'aria-hidden': 'true' } }));
-    this.row.append(this.box, this.dictate.el, this.sendBtn);
+    this.fileInput = h('input', { type: 'file', hidden: true, attrs: { multiple: true, 'aria-hidden': 'true', tabindex: '-1' } });
+    this.fileInput.addEventListener('change', () => {
+      this.addFiles([...(this.fileInput.files ?? [])]);
+      this.fileInput.value = '';
+    });
+    this.attachBtn = iconButton(ICONS.attach, tr('Anexar imagem ou arquivo (ou cole uma imagem com Ctrl+V)'), () => this.fileInput.click(), 'ui-msg__attach');
+    setHidden(this.attachBtn, true);
+    this.fileList = h('ul', { class: 'ui-msg__files', hidden: true, attrs: { 'aria-label': tr('Anexos') } });
+    this.row.append(this.box, this.attachBtn, this.fileInput, this.dictate.el, this.sendBtn);
     // Clique na "linha do prompt" (fora do botão) põe o cursor na caixa, como num terminal.
     this.row.addEventListener('mousedown', (e) => {
       if (e.target === this.row && !this.box.disabled) {
@@ -115,7 +137,7 @@ export class MessageComposer {
     this.hint = h('p', { class: 'ui-msg__hint', hidden: true });
     this.status = h('p', { class: 'ui-msg__status', role: 'status', hidden: true, attrs: { 'aria-live': 'polite' } });
     this.tip = term ? null : h('p', { class: 'ui-msg__tip', text: composerTip() });
-    this.el = h('div', { class: `ui-msg ui-msg--${variant}` }, this.hint, this.row, this.dictStatus, this.status, this.tip);
+    this.el = h('div', { class: `ui-msg ui-msg--${variant}` }, this.hint, this.row, this.fileList, this.dictStatus, this.status, this.tip);
   }
 
   /**
@@ -144,8 +166,13 @@ export class MessageComposer {
       this.box.value = ready ? (this.drafts.get(key) ?? '') : '';
       this.box.style.height = '';
       if (ready) requestAnimationFrame(() => this.resize());
+      this.renderFiles();
     }
     this.box.disabled = !ready;
+    // Anexos sobem pelo depósito do Novo agente: só com ele liberado para este acesso.
+    const canAttach = ready && !store.mock && access().spawn;
+    setHidden(this.attachBtn, !canAttach);
+    if (!canAttach) setHidden(this.fileList, true);
     const name = agent?.name ?? tr('o agente');
     const placeholder = ready ? (term ? tr('Mensagem para {0} (Enter manda, Shift+Enter quebra a linha)', [name]) : tr('Mensagem para {0}…', [name])) : mode.text;
     setAttr(this.box, 'placeholder', placeholder);
@@ -228,7 +255,49 @@ export class MessageComposer {
   }
 
   private syncButton(): void {
-    this.sendBtn.disabled = this.mode.kind !== 'ready' || !canSend(this.box.value) || this.states.get(this.agentId)?.phase === 'sending';
+    this.sendBtn.disabled = this.mode.kind !== 'ready' || !this.sendable(this.box.value, this.files.get(this.agentId)?.length ?? 0) || this.states.get(this.agentId)?.phase === 'sending';
+  }
+
+  /** Texto válido, ou só anexos (o texto pode ficar vazio, mas não passar do limite). */
+  private sendable(raw: string, files: number): boolean {
+    return canSend(raw) || (files > 0 && messageText(raw).length <= MESSAGE_MAX);
+  }
+
+  private addFiles(list: File[]): void {
+    const cur = [...(this.files.get(this.agentId) ?? [])];
+    for (const file of list) {
+      if (cur.length >= MAX_FILES) {
+        this.setState(this.agentId, { phase: 'rejected', error: tr('No máximo {0} anexos por mensagem.', [MAX_FILES]), at: Date.now() });
+        break;
+      }
+      if (file.size > MAX_FILE_BYTES) {
+        this.setState(this.agentId, { phase: 'rejected', error: tr('{0} passa de {1} MB.', [file.name, MAX_FILE_BYTES / 1024 / 1024]), at: Date.now() });
+        continue;
+      }
+      if (file.size) cur.push(file);
+    }
+    this.files.set(this.agentId, cur);
+    this.renderFiles();
+    this.syncButton();
+  }
+
+  /** A lista de anexos do agente da caixa: miniatura das imagens, nome e um X para tirar. */
+  private renderFiles(): void {
+    for (const img of this.fileList.querySelectorAll('img')) URL.revokeObjectURL(img.src);
+    this.fileList.replaceChildren();
+    const files = this.files.get(this.agentId) ?? [];
+    for (const file of files) {
+      const thumb = file.type.startsWith('image/')
+        ? h('img', { class: 'ui-msg__thumb', attrs: { src: URL.createObjectURL(file), alt: '' } })
+        : h('span', { class: 'ui-msg__thumb ui-msg__thumb--doc', attrs: { 'aria-hidden': 'true' }, text: (file.name.split('.').pop() ?? '').slice(0, 4).toUpperCase() });
+      const remove = iconButton(ICONS.close, tr('Tirar {0}', [file.name]), () => {
+        this.files.set(this.agentId, (this.files.get(this.agentId) ?? []).filter((f) => f !== file));
+        this.renderFiles();
+        this.syncButton();
+      }, 'ui-icon-btn--sm');
+      this.fileList.append(h('li', { class: 'ui-msg__file' }, thumb, h('span', { class: 'ui-msg__file-name', text: file.name, attrs: { title: file.name } }), remove));
+    }
+    setHidden(this.fileList, !files.length);
   }
 
   /** Cresce com o texto até o limite do CSS (~6 linhas; depois rola). Escondida, mede quando aparecer. */
@@ -248,21 +317,35 @@ export class MessageComposer {
   private async send(): Promise<void> {
     const agentId = this.agentId;
     const raw = this.box.value;
-    if (this.mode.kind !== 'ready' || !canSend(raw) || this.states.get(agentId)?.phase === 'sending') return;
+    const files = [...(this.files.get(agentId) ?? [])];
+    if (this.mode.kind !== 'ready' || !this.sendable(raw, files.length) || this.states.get(agentId)?.phase === 'sending') return;
     this.providers.set(agentId, this.provider);
     this.setState(agentId, { phase: 'sending', at: Date.now() });
     let r: { message: OutboxMessage } | { error: string };
     try {
-      r = await this.ctx.store.sendMessage(agentId, messageText(raw));
-    } catch {
-      r = { error: OFFLINE_ERROR };
+      const ids: string[] = [];
+      for (const f of files) {
+        const up = await fetch('/api/spawn/attachments', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: f.name, type: f.type, data: await fileToBase64(f) }),
+        });
+        const body = (await up.json().catch(() => ({}))) as { id?: unknown; error?: unknown };
+        if (!up.ok || typeof body.id !== 'string') throw new AttachError(typeof body.error === 'string' ? body.error : tr('erro {0}', [up.status]));
+        ids.push(body.id);
+      }
+      r = await this.ctx.store.sendMessage(agentId, messageText(raw), ids);
+    } catch (err) {
+      r = { error: err instanceof AttachError ? tr('anexo não subiu: {0}', [err.message]) : OFFLINE_ERROR };
     }
     if ('error' in r) {
       // Recusada: o texto continua na caixa para tentar de novo.
       this.setState(agentId, { phase: 'rejected', error: r.error, at: Date.now() });
       return;
     }
-    // Na fila: a caixa esvazia (a não ser que você tenha continuado a escrever enquanto o envio ia).
+    // Na fila: os anexos enviados saem da lista, e a caixa esvazia (a não ser que você tenha continuado a escrever).
+    this.files.set(agentId, (this.files.get(agentId) ?? []).filter((f) => !files.includes(f)));
+    if (this.agentId === agentId) this.renderFiles();
     if ((this.drafts.get(agentId) ?? '') === raw) {
       this.drafts.delete(agentId);
       if (this.agentId === agentId && this.box.value === raw) {
@@ -297,4 +380,14 @@ export class MessageComposer {
     };
     setTimeout(() => void step(), pollDelay(0));
   }
+}
+
+class AttachError extends Error {}
+
+/** Nome para a imagem colada (o navegador chama todas de image.png): print-1.png, print-2.jpg... */
+function pastedName(type: string, i: number): string {
+  const ext = (/^image\/(png|jpe?g|gif|webp|bmp)$/.exec(type)?.[1] ?? 'png').replace('jpeg', 'jpg');
+  const d = new Date();
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `print-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}${i ? `-${i + 1}` : ''}.${ext}`;
 }

@@ -10,9 +10,15 @@
 //   POST /api/codex/bridge/ack  (auxiliar) {results: [{id, ok, error?}]}: 200 {ok: true}
 //   POST /api/opencode/bridge/poll (plugin do OpenCode) {session}: 200 {messages: [{id, text}]} (só as da sessão; marca a presença)
 //   POST /api/opencode/bridge/ack  (plugin) {session, results: [{id, ok, error?}]}: 200 {ok: true}
+//   POST /api/host/msgfiles/poll   (auxiliar do host) {}: 200 {jobs: [{id, files: [{name, type, data}]}]}
+//   POST /api/host/msgfiles/ack    (auxiliar) {results: [{id, ok, paths?, error?}]}: 200 {ok: true}
+//   POST /api/messages aceita também `attachments: [id]` (ids de POST /api/spawn/attachments): os arquivos são
+//   gravados no computador (messages/files.ts) e os caminhos vão no fim do texto.
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { HttpError, readJson, sendJson } from '../http/app';
 import { InvalidRequest, MAX_OPEN, type MessageRegistry } from './registry';
+import type { MessageFiles } from './files';
+import { promptWithAttachments } from '../spawn/attachments';
 import { tr } from '../../shared/i18n';
 
 const ITEM = /^\/api\/messages\/([^/]+)$/;
@@ -29,9 +35,23 @@ function fail(res: ServerResponse, err: unknown): void {
   else sendJson(res, 500, { error: tr('erro interno') });
 }
 
-export function createMessageRoutes(registry: MessageRegistry): (req: IncomingMessage, res: ServerResponse, path: string) => void {
+export function createMessageRoutes(registry: MessageRegistry, files?: MessageFiles): (req: IncomingMessage, res: ServerResponse, path: string) => void {
   const send = async (req: IncomingMessage, res: ServerResponse) => {
-    const r = registry.send(await readJson(req));
+    let body = await readJson(req);
+    const ids = body && typeof body === 'object' ? (body as { attachments?: unknown }).attachments : undefined;
+    if (ids !== undefined && !(Array.isArray(ids) && !ids.length)) {
+      if (!files) return sendJson(res, 400, { error: tr('anexos desligados') });
+      const b = body as { agentId?: unknown; text?: unknown };
+      // Antes de gravar: o agente recebe mensagens agora (senão os arquivos ficariam no disco à toa).
+      if (typeof b.agentId !== 'string' || !registry.canMessage(b.agentId)) return sendJson(res, 409, { error: tr('este agente não recebe mensagens agora') });
+      const paths = await files.prepare(ids);
+      if ('error' in paths) return sendJson(res, 400, { error: paths.error });
+      body = { agentId: b.agentId, text: promptWithAttachments(typeof b.text === 'string' ? b.text : '', paths) };
+    } else if (body && typeof body === 'object' && 'attachments' in body) {
+      const { attachments: _drop, ...rest } = body as Record<string, unknown>;
+      body = rest;
+    }
+    const r = registry.send(body);
     if ('message' in r) return sendJson(res, 201, r.message);
     switch (r.error) {
       case 'not-found':
@@ -92,6 +112,17 @@ export function createMessageRoutes(registry: MessageRegistry): (req: IncomingMe
     if (path === '/api/codex/bridge/ack') return post(req, res, codexAck);
     if (path === '/api/opencode/bridge/poll') return post(req, res, opencodePoll);
     if (path === '/api/opencode/bridge/ack') return post(req, res, opencodeAck);
+    if (path === '/api/host/msgfiles/poll') {
+      if (!files) return sendJson(res, 404, { error: tr('rota desconhecida') });
+      return post(req, res, async (_q, r) => sendJson(r, 200, { jobs: files.poll() }));
+    }
+    if (path === '/api/host/msgfiles/ack') {
+      if (!files) return sendJson(res, 404, { error: tr('rota desconhecida') });
+      return post(req, res, async (q, r) => {
+        files.ack(await readJson(q));
+        sendJson(r, 200, { ok: true });
+      });
+    }
     if (path === '/api/antigravity/bridge/poll') return post(req, res, antigravityPoll);
     if (path === '/api/antigravity/bridge/ack') return post(req, res, antigravityAck);
     const m = ITEM.exec(path);

@@ -11490,3 +11490,52 @@ html.is-replay #world {
 .ui-side__pending > summary::after { content: ' ▸'; }
 .ui-side__pending[open] > summary::after { content: ' ▾'; }
 .ui-side__pending[open] .ui-pending__list { max-height: 32vh; overflow-y: auto; margin-top: 6px; }
+
+/* Anexos da caixa de mensagem (imagem colada com Ctrl+V ou escolhida no clipe). */
+.ui-msg__attach {
+  flex: none;
+  align-self: flex-end;
+}
+
+.ui-msg__files {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.ui-msg__file {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 3px 3px 3px 3px;
+  border-radius: 8px;
+  border: 1px solid var(--ui-line);
+  background: var(--ui-bg-soft);
+}
+
+.ui-msg__thumb {
+  width: 40px;
+  height: 40px;
+  border-radius: 6px;
+  object-fit: cover;
+}
+
+.ui-msg__thumb--doc {
+  display: grid;
+  place-items: center;
+  font: 600 9px/1 var(--font-px);
+  color: var(--ui-muted);
+  border: 1px solid var(--ui-line-strong);
+}
+
+.ui-msg__file-name {
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+}

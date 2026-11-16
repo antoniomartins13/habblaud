@@ -87,7 +87,7 @@ export function formatBytes(n: number): string {
   return `${(n / 1024 / 1024).toFixed(1).replace('.', ',')} MB`;
 }
 
-function fileToBase64(file: Blob): Promise<string> {
+export function fileToBase64(file: Blob): Promise<string> {
   return new Promise((ok, fail) => {
     const r = new FileReader();
     r.onload = () => ok(String(r.result).replace(/^data:[^,]*,/, ''));
@@ -188,6 +188,13 @@ export class SpawnPanel {
     this.prompt = h('textarea', {
       class: 'ui-rename__input ui-spawn__prompt',
       attrs: { id: 'ui-spawn-prompt', rows: 5, maxlength: SPAWN_PROMPT_MAX, placeholder: tr('O que o agente deve fazer (opcional)') },
+    });
+    // Ctrl+V com imagem (print da tela): vira anexo do pedido; texto colado segue normal.
+    this.prompt.addEventListener('paste', (e) => {
+      const pasted = [...(e.clipboardData?.items ?? [])].filter((i) => i.kind === 'file').map((i) => i.getAsFile()).filter((f): f is File => !!f);
+      if (!pasted.length) return;
+      if (!e.clipboardData?.getData('text/plain')) e.preventDefault();
+      this.addFiles(pasted);
     });
     this.fileInput = h('input', { type: 'file', hidden: true, attrs: { multiple: true, 'aria-hidden': 'true', tabindex: '-1' } });
     this.fileInput.addEventListener('change', () => {

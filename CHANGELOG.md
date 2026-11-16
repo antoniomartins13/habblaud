@@ -12,6 +12,7 @@ do meio (0.**3**.0).
 
 ### Adicionado
 
+- **Imagens e arquivos na caixa de mensagem.** Cole uma imagem com Ctrl+V (print da tela) ou anexe pelo clipe: os arquivos são gravados em `~/.habblaud/attachments/` no computador (no Docker, pelo auxiliar do host) e a mensagem chega à sessão com os caminhos para o agente ler. Vale para qualquer agente que recebe mensagens; só aparece com o Novo agente liberado (é o mesmo depósito de anexos). O Ctrl+V com imagem também vale no pedido do Novo agente.
 - **Cartão da revisão de colega com o roteiro.** Revisão de MR (`.local/ambientes/mr-*.json`) com o ambiente no ar aparece na sala dela com os botões **Roteiro** e **Revisão** e os links dos servidores e dos MRs. Não tem Concluir nem Pedir correção: quem aprova é o merge no GitLab, e o cartão some quando o ambiente cai.
 - **Salas por funcionalidade do pipeline do Orca (`HABBLAUD_PIPELINE_DIR`).** Com a pasta `_pipeline` configurada, as
   sessões nos worktrees e nas pastas das tarefas da mesma entrega (o `entrega` do `task.json`, a unidade que o CP1

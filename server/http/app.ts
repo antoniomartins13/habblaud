@@ -169,7 +169,9 @@ function isMessagesPath(path: string): boolean {
     path === '/api/opencode/bridge/poll' ||
     path === '/api/opencode/bridge/ack' ||
     path === '/api/antigravity/bridge/poll' ||
-    path === '/api/antigravity/bridge/ack'
+    path === '/api/antigravity/bridge/ack' ||
+    path === '/api/host/msgfiles/poll' ||
+    path === '/api/host/msgfiles/ack'
   );
 }
 

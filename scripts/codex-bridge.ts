@@ -269,6 +269,40 @@ export async function antigravityMessageRound(post: Post, log: (line: string) =>
   return { state: 'ok', results };
 }
 
+/**
+ * Anexos das mensagens (imagem colada na caixa de mensagem): busca em /api/host/msgfiles/poll, grava em
+ * ~/.habblaud/attachments/ (os mesmos limites e nomes seguros do Novo agente) e devolve os caminhos em /ack.
+ */
+export async function msgFilesRound(
+  post: Post,
+  log: (line: string) => void = () => {},
+  write: (id: string, files: readonly Attachment[]) => string[] = (id, files) => writeAttachments(attachmentsRoot(), id, files),
+): Promise<RoundResult> {
+  const polled = await post('/api/host/msgfiles/poll', {});
+  if (!polled) return { state: 'down' };
+  const list = rec(polled.json)?.jobs;
+  if (polled.status !== 200 || !Array.isArray(list)) return { state: 'refused', status: polled.status };
+  const results: Array<BridgeResult & { paths?: string[] }> = [];
+  for (const raw of list) {
+    const id = typeof rec(raw)?.id === 'string' ? (rec(raw)!.id as string) : '';
+    if (!id) continue;
+    const files = checkFiles(rec(raw)?.files);
+    if ('error' in files) {
+      results.push({ id, ok: false, error: files.error });
+      continue;
+    }
+    try {
+      const paths = write(id, files);
+      results.push({ id, ok: true, paths });
+      log(tr('✓ {0} anexo(s) de mensagem gravado(s)', [paths.length]));
+    } catch (err) {
+      results.push({ id, ok: false, error: String((err as Error)?.message ?? err) });
+    }
+  }
+  if (results.length) await post('/api/host/msgfiles/ack', { results });
+  return { state: 'ok', results };
+}
+
 /** Anexos de um pedido vindo do Habblaud: nomes seguros, base64 válido, tamanho e quantidade no limite. */
 export function checkFiles(raw: unknown): Attachment[] | { error: string } {
   if (raw === undefined) return [];
@@ -574,6 +608,7 @@ async function main(): Promise<void> {
       if (spawned.state === 'refused') spawnRetryAt = Date.now() + REFUSED_RETRY_MS;
     }
     await antigravityMessageRound(post, log);
+    await msgFilesRound(post, log);
     const r = run ? await round(post, run, log) : spawned;
     const state =
       r.state === 'down'
