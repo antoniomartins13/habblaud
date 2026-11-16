@@ -10,7 +10,7 @@ import { createApiHandler } from '../http/app';
 import { createRequestGuard } from '../http/guard';
 import { Hub } from '../http/sse';
 import { setQuiet } from '../log';
-import { MessageFiles } from '../messages/files';
+import { MessageFiles, sessionFolder } from '../messages/files';
 import { createMessageRoutes } from '../messages/http';
 import { MessageRegistry } from '../messages/registry';
 import { NameStore } from '../model/names';
@@ -64,7 +64,36 @@ describe('MessageFiles', () => {
   });
 });
 
+describe('pasta por sessão', () => {
+  it('sessionFolder: <Nome>-<sessão8>, sem acento nem separador', () => {
+    expect(sessionFolder('Noemi', 'f443e520-f36c-4fff-9d48-b850a898a537')).toBe('Noemi-f443e520');
+    expect(sessionFolder('Flávia', '62db5fc0-15f2')).toBe('Flavia-62db5fc0');
+    expect(sessionFolder('../../etc', undefined)).toBe('etc');
+    expect(sessionFolder(undefined, undefined)).toBeUndefined();
+  });
+
+  it('o trabalho do auxiliar leva a pasta do agente', async () => {
+    const store = new AttachmentStore();
+    const files = new MessageFiles({ store, direct: false, timeoutMs: 1000, folderOf: () => 'Noemi-f443e520' });
+    const p = files.prepare([(store.put(PNG) as { id: string }).id], 'claude:x');
+    await Promise.resolve();
+    const [job] = files.poll();
+    expect(job!.folder).toBe('Noemi-f443e520');
+    files.ack({ results: [{ id: job!.id, ok: true, paths: ['/h/Noemi-f443e520/a/print.png'] }] });
+    expect(await p).toEqual(['/h/Noemi-f443e520/a/print.png']);
+  });
+});
+
 describe('msgFilesRound (auxiliar do host)', () => {
+  it('pasta da sessão segura vai para a gravação; com "..", fica na raiz', async () => {
+    const seen: Array<string | undefined> = [];
+    for (const folder of ['Noemi-f443e520', '../fora', 'a/b']) {
+      const post: Post = async (path) => (path === '/api/host/msgfiles/poll' ? { status: 200, json: { jobs: [{ id: 'j', folder, files: [{ name: 'x.png', type: 'image/png', data: PNG.data.toString('base64') }] }] } } : { status: 200, json: {} });
+      await msgFilesRound(post, () => {}, (_id, _f, d) => (seen.push(d), ['/h/x.png']));
+    }
+    expect(seen).toEqual(['Noemi-f443e520', undefined, undefined]);
+  });
+
   it('grava os anexos do trabalho e devolve os caminhos', async () => {
     const calls: Array<[string, unknown]> = [];
     const post: Post = async (path, body) => {

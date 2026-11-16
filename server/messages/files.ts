@@ -7,13 +7,23 @@
 // em POST /api/host/msgfiles/poll e devolve os caminhos em /ack. O envio da mensagem espera essa gravação (até
 // MSGFILES_TIMEOUT_MS); sem resposta, a mensagem é recusada e o texto continua na caixa.
 import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
 import { attachmentsRoot, writeAttachments, type Attachment, type AttachmentStore } from '../spawn/attachments';
 import { tr } from '../../shared/i18n';
 
 export const MSGFILES_TIMEOUT_MS = 15_000;
 
+/** Subpasta da sessão: "<Nome>-<sessão8>", só letras, números, ponto, hífen e sublinhado (nunca sobe de pasta). */
+export function sessionFolder(name: string | undefined, sessionId: string | undefined): string | undefined {
+  const clean = (v: string) => v.normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^\w.-]+/g, '_').replace(/^[._-]+|[._-]+$/g, '');
+  const parts = [clean(name ?? '').slice(0, 40), clean(sessionId ?? '').slice(0, 8)].filter(Boolean);
+  const out = parts.join('-');
+  return out && out !== '.' && out !== '..' ? out : undefined;
+}
+
 interface Job {
   id: string;
+  folder?: string;
   files: Attachment[];
   sent: boolean;
   done: (r: string[] | { error: string }) => void;
@@ -24,7 +34,9 @@ export interface MessageFilesOptions {
   store: AttachmentStore;
   /** true = o próprio servidor grava (modo Node); false = o auxiliar do host grava (Docker). */
   direct: boolean;
-  writeFiles?: (id: string, files: readonly Attachment[]) => string[];
+  writeFiles?: (id: string, files: readonly Attachment[], folder?: string) => string[];
+  /** Subpasta (por sessão) do agente que recebe a mensagem. */
+  folderOf?: (agentId: string) => string | undefined;
   timeoutMs?: number;
   newId?: () => string;
 }
@@ -35,16 +47,17 @@ export class MessageFiles {
   constructor(private readonly opts: MessageFilesOptions) {}
 
   /** Grava os anexos `ids` e devolve os caminhos no computador; sem ids, nada a fazer. Nunca lança. */
-  async prepare(ids: unknown): Promise<string[] | { error: string }> {
+  async prepare(ids: unknown, agentId?: string): Promise<string[] | { error: string }> {
     if (ids === undefined || (Array.isArray(ids) && !ids.length)) return [];
     const taken = this.opts.store.take(ids);
     if ('error' in taken) return taken;
     const bytes = taken.reduce((n, f) => n + f.data.length, 0);
     const id = (this.opts.newId ?? randomUUID)();
+    const folder = agentId ? this.opts.folderOf?.(agentId) : undefined;
     try {
       if (this.opts.direct) {
         try {
-          return (this.opts.writeFiles ?? ((i, f) => writeAttachments(attachmentsRoot(), i, f)))(id, taken);
+          return (this.opts.writeFiles ?? ((i, f, d) => writeAttachments(d ? join(attachmentsRoot(), d) : attachmentsRoot(), i, f)))(id, taken, folder);
         } catch (err) {
           return { error: tr('não consegui gravar os anexos: {0}', [String((err as Error)?.message ?? err)]) };
         }
@@ -57,6 +70,7 @@ export class MessageFiles {
         timer.unref?.();
         this.jobs.set(id, {
           id,
+          folder,
           files: taken,
           sent: false,
           timer,
@@ -73,12 +87,12 @@ export class MessageFiles {
   }
 
   /** Trabalhos para o auxiliar do host: cada um vai uma vez só. */
-  poll(): Array<{ id: string; files: Array<{ name: string; type: string; data: string }> }> {
+  poll(): Array<{ id: string; folder?: string; files: Array<{ name: string; type: string; data: string }> }> {
     const out = [];
     for (const job of this.jobs.values()) {
       if (job.sent) continue;
       job.sent = true;
-      out.push({ id: job.id, files: job.files.map((f) => ({ name: f.name, type: f.type, data: f.data.toString('base64') })) });
+      out.push({ id: job.id, ...(job.folder ? { folder: job.folder } : {}), files: job.files.map((f) => ({ name: f.name, type: f.type, data: f.data.toString('base64') })) });
     }
     return out;
   }

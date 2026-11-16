@@ -276,7 +276,7 @@ export async function antigravityMessageRound(post: Post, log: (line: string) =>
 export async function msgFilesRound(
   post: Post,
   log: (line: string) => void = () => {},
-  write: (id: string, files: readonly Attachment[]) => string[] = (id, files) => writeAttachments(attachmentsRoot(), id, files),
+  write: (id: string, files: readonly Attachment[], folder?: string) => string[] = (id, files, folder) => writeAttachments(folder ? join(attachmentsRoot(), folder) : attachmentsRoot(), id, files),
 ): Promise<RoundResult> {
   const polled = await post('/api/host/msgfiles/poll', {});
   if (!polled) return { state: 'down' };
@@ -291,8 +291,11 @@ export async function msgFilesRound(
       results.push({ id, ok: false, error: files.error });
       continue;
     }
+    // Subpasta da sessão: só um nome simples (nunca separador nem "..": fica dentro de attachments/).
+    const rawFolder = rec(raw)?.folder;
+    const folder = typeof rawFolder === 'string' && /^[\w][\w.-]{0,59}$/.test(rawFolder) && !rawFolder.includes('..') ? rawFolder : undefined;
     try {
-      const paths = write(id, files);
+      const paths = write(id, files, folder);
       results.push({ id, ok: true, paths });
       log(tr('✓ {0} anexo(s) de mensagem gravado(s)', [paths.length]));
     } catch (err) {

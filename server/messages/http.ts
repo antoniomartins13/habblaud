@@ -44,7 +44,7 @@ export function createMessageRoutes(registry: MessageRegistry, files?: MessageFi
       const b = body as { agentId?: unknown; text?: unknown };
       // Antes de gravar: o agente recebe mensagens agora (senão os arquivos ficariam no disco à toa).
       if (typeof b.agentId !== 'string' || !registry.canMessage(b.agentId)) return sendJson(res, 409, { error: tr('este agente não recebe mensagens agora') });
-      const paths = await files.prepare(ids);
+      const paths = await files.prepare(ids, b.agentId);
       if ('error' in paths) return sendJson(res, 400, { error: paths.error });
       body = { agentId: b.agentId, text: promptWithAttachments(typeof b.text === 'string' ? b.text : '', paths) };
     } else if (body && typeof body === 'object' && 'attachments' in body) {

@@ -2,7 +2,7 @@
 // mantém o modelo do escritório e transmite via SSE. Sem dependências de runtime.
 //   npm run dev    -> tsx server/index.ts --dev (Vite em middleware mode, HMR no mesmo servidor)
 //   npm start      -> node dist/server/index.js (serve dist/client)
-import { MessageFiles } from './messages/files';
+import { MessageFiles, sessionFolder } from './messages/files';
 import http from 'node:http';
 import { join } from 'node:path';
 import { codexDirsRefused, isDefaultDir } from './accounts/detect';
@@ -292,7 +292,17 @@ const ptyOptIn = isTruthy(ptyFlag);
 const spawnOn = config.messages && ptyOptIn;
 const attachments = spawnOn ? new AttachmentStore() : undefined;
 // Anexos das mensagens (imagem colada na caixa): o mesmo depósito do Novo agente; no Docker, o auxiliar do host grava.
-const messageFiles = attachments ? new MessageFiles({ store: attachments, direct: !config.inDocker }) : undefined;
+const messageFiles = attachments
+  ? new MessageFiles({
+      store: attachments,
+      direct: !config.inDocker,
+      // ~/.habblaud/attachments/<Nome>-<sessão8>/: os anexos de cada sessão juntos.
+      folderOf: (agentId) => {
+        const a = office.get(agentId);
+        return sessionFolder(a?.name, a?.sessionId);
+      },
+    })
+  : undefined;
 const spawnBin = config.inDocker ? undefined : runnableClaudeBin(process.env);
 const spawn = spawnOn
   ? new SpawnService(config.inDocker ? { attachments } : { opener: createOpener(), cli: spawnBin ? createCliRunner(spawnBin) : undefined, attachments })
