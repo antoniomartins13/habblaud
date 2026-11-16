@@ -308,7 +308,7 @@ const spawn = spawnOn
   ? new SpawnService(config.inDocker ? { attachments } : { opener: createOpener(), cli: spawnBin ? createCliRunner(spawnBin) : undefined, attachments })
   : undefined;
 // Encerrar pelo escritório: no Docker, pelo mesmo auxiliar do host e com a mesma trava do novo agente.
-const stop = spawnOn && config.inDocker ? new StopService() : undefined;
+const stop = spawnOn && config.inDocker ? new StopService({ onGone: (sid, provider) => provider === 'antigravity' && antigravity?.forget(sid) }) : undefined;
 // Ditado: no Docker quem transcreve é o auxiliar do host; no Node, o servidor, se achar o Whisper local.
 const whisper = config.messages && !config.inDocker ? findWhisper() : undefined;
 const dictation = config.messages

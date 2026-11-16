@@ -192,6 +192,13 @@ describe('stopAgySession (host, Antigravity)', () => {
     expect(killed).toEqual([]);
   });
 
+  it('nenhum agy cita a conversa: gone (fantasma); só headless cita: sem gone (está viva)', async () => {
+    const nada = fakeProc({ '50': { logText: 'outra conversa' } });
+    expect(await stopAgySession(CONV, nada.deps)).toEqual({ ok: false, error: 'o agy dessa conversa não está rodando neste computador', gone: true });
+    const runner = fakeProc({ '51': { cmdline: ['agy', '-p', 'x'], logText: CONV } });
+    expect(await stopAgySession(CONV, runner.deps)).not.toHaveProperty('gone');
+  });
+
   it('dois candidatos, PID trocado no meio ou id inválido: nada é encerrado', async () => {
     const dois = fakeProc({ '30': { logText: CONV }, '31': { logText: CONV } });
     expect((await stopAgySession(CONV, dois.deps)).ok).toBe(false);

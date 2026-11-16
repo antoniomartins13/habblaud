@@ -264,6 +264,14 @@ export class AntigravitySource implements AgentSource, AntigravityLive {
     t.status = status;
   }
 
+  /** A conversa já não roda neste computador (o Encerrar não achou o processo): sai do escritório agora. */
+  forget(conversationId: string): void {
+    const key = `antigravity:${conversationId}`;
+    const t = this.trackers.get(key);
+    if (t?.inOffice || this.opts.office.get(key)) this.opts.office.closeMain(key);
+    this.trackers.delete(key);
+  }
+
   /** Tira do escritório as conversas sem evento há PRESENCE_MS; a fase do runner que já ficou ociosa sai em
    *  PIPELINE_IDLE_MS (o processo do agy headless encerra no Stop e não volta: sem isso, a sala fica cheia de
    *  fantasmas por meia hora). */

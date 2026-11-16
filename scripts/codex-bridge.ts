@@ -414,7 +414,7 @@ export async function stopRound(
   if (!polled) return 'down';
   const list = rec(polled.json)?.stops;
   if (polled.status !== 200 || !Array.isArray(list)) return 'refused';
-  const results: Array<{ id: string; ok: boolean; how?: string; error?: string }> = [];
+  const results: Array<{ id: string; ok: boolean; how?: string; error?: string; gone?: true }> = [];
   for (const raw of list) {
     const id = typeof rec(raw)?.id === 'string' ? (rec(raw)!.id as string) : '';
     const sessionId = typeof rec(raw)?.sessionId === 'string' ? (rec(raw)!.sessionId as string) : '';
@@ -427,7 +427,7 @@ export async function stopRound(
     } catch (err) {
       r = { ok: false, error: String((err as Error)?.message ?? err) };
     }
-    results.push(r.ok ? { id, ok: true, how: r.how } : { id, ok: false, error: r.error });
+    results.push(r.ok ? { id, ok: true, how: r.how } : { id, ok: false, error: r.error, ...(r.gone ? { gone: true } : {}) });
     log(r.ok ? tr('✓ sessão {0} encerrada ({1})', [sessionId.slice(0, 8), r.how === 'job' ? 'claude stop' : agy ? 'agy, SIGTERM' : 'SIGTERM']) : tr('✗ sessão {0} não encerrada: {1}', [sessionId.slice(0, 8), r.error]));
   }
   if (results.length) await post('/api/host/stop/ack', { results });

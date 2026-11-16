@@ -58,6 +58,8 @@ interface Entry {
 export interface StopServiceOptions {
   now?: () => number;
   newId?: () => string;
+  /** O auxiliar não achou o processo da sessão (ela já tinha saído): o escritório tira o agente fantasma. */
+  onGone?: (sessionId: string, provider: StopProvider) => void;
 }
 
 export class StopService {
@@ -118,6 +120,11 @@ export class StopService {
       if (x.ok === true) {
         e.info.status = 'stopped';
         e.info.how = x.how === 'job' ? 'job' : 'signal';
+      } else if (x.gone === true && e.info.provider === 'antigravity') {
+        // Já não rodava (morreu sem o Stop do hook): para quem pediu, está encerrada; o agente sai do escritório.
+        e.info.status = 'stopped';
+        e.info.how = 'signal';
+        this.opts.onGone?.(e.info.sessionId, e.info.provider);
       } else {
         e.info.status = 'failed';
         e.info.error = typeof x.error === 'string' && x.error ? x.error.slice(0, ERROR_MAX) : tr('o auxiliar não encerrou a sessão');
@@ -145,7 +152,8 @@ export class StopService {
 
 // ---------------------------------------------------------------- lado do host (auxiliar)
 
-export type StopResult = { ok: true; how: StopHow } | { ok: false; error: string };
+/** `gone`: o processo da sessão já não existe (agente fantasma no escritório: pode sair). */
+export type StopResult = { ok: true; how: StopHow } | { ok: false; error: string; gone?: true };
 
 export interface HostStopDeps {
   /** Pastas das contas do Claude Code no computador (discoverClaudeDirs). */
@@ -254,7 +262,7 @@ export interface AgyStopDeps {
 }
 
 /** O processo agy interativo do usuário que está na conversa `conversationId`, ou o motivo de não achar um só. */
-export function findAgyProcess(conversationId: string, deps: AgyStopDeps = {}): { pid: number } | { error: string } {
+export function findAgyProcess(conversationId: string, deps: AgyStopDeps = {}): { pid: number } | { error: string; gone?: true } {
   const root = deps.procRoot ?? '/proc';
   const readDir = deps.readDir ?? ((d: string) => readdirSync(d));
   const readFile = deps.readFile ?? ((f: string) => readFileSync(f, 'utf8'));
@@ -268,12 +276,13 @@ export function findAgyProcess(conversationId: string, deps: AgyStopDeps = {}): 
     return { error: tr('sem acesso à lista de processos deste computador') };
   }
   const found: number[] = [];
+  /** Algum agy do usuário que não pode ser encerrado (headless/runner) cita a conversa: ela está viva. */
+  let protectedAlive = false;
   for (const pid of pids) {
     const dir = join(root, pid);
     try {
       if (readFile(join(dir, 'comm')).trim() !== 'agy' || ownerOf(dir) !== uid) continue;
-      if (readFile(join(dir, 'cmdline')).split('\0').some(AGY_HEADLESS)) continue;
-      if (RUNNER_ENV.test(readFile(join(dir, 'environ')))) continue;
+      const skip = readFile(join(dir, 'cmdline')).split('\0').some(AGY_HEADLESS) || RUNNER_ENV.test(readFile(join(dir, 'environ')));
       const logs = readDir(join(dir, 'fd'))
         .map((fd) => {
           try {
@@ -283,13 +292,15 @@ export function findAgyProcess(conversationId: string, deps: AgyStopDeps = {}): 
           }
         })
         .filter((target) => AGY_LOG.test(target));
-      if (logs.some((log) => readFile(log).includes(conversationId))) found.push(Number(pid));
+      if (!logs.some((log) => readFile(log).includes(conversationId))) continue;
+      if (skip) protectedAlive = true;
+      else found.push(Number(pid));
     } catch {
       // processo saiu no meio da leitura, ou não é nosso: ignora
     }
   }
   if (found.length === 1) return { pid: found[0]! };
-  if (!found.length) return { error: tr('o agy dessa conversa não está rodando neste computador') };
+  if (!found.length) return { error: tr('o agy dessa conversa não está rodando neste computador'), ...(protectedAlive ? {} : { gone: true as const }) };
   return { error: tr('mais de um agy cita essa conversa: nada foi encerrado') };
 }
 
@@ -297,7 +308,7 @@ export function findAgyProcess(conversationId: string, deps: AgyStopDeps = {}): 
 export async function stopAgySession(conversationId: string, deps: AgyStopDeps = {}): Promise<StopResult> {
   if (!SESSION_ID.test(conversationId)) return { ok: false, error: tr('sessão inválida') };
   const first = findAgyProcess(conversationId, deps);
-  if ('error' in first) return { ok: false, error: first.error };
+  if ('error' in first) return { ok: false, error: first.error, ...(first.gone ? { gone: true as const } : {}) };
   const procInfo = deps.procInfo ?? ((pid: number) => readProcInfo(pid));
   const before = await procInfo(first.pid);
   if (!before) return { ok: false, error: tr('o processo da sessão já não existe') };

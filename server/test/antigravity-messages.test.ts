@@ -117,3 +117,31 @@ describe('rotas /api/antigravity/bridge', () => {
     }
   });
 });
+
+describe('Encerrar agy que já não roda (fantasma)', () => {
+  it('auxiliar diz gone: o pedido conta como encerrado e o escritório tira o agente', async () => {
+    const { StopService } = await import('../spawn/stop');
+    const gone: string[] = [];
+    const stop = new StopService({ onGone: (sid) => gone.push(sid) });
+    stop.poll();
+    const r = stop.submit(SES, 'antigravity');
+    if (!('stop' in r)) throw new Error('sem pedido');
+    stop.poll();
+    stop.ack({ results: [{ id: r.stop.id, ok: false, error: 'não está rodando', gone: true }] });
+    expect(stop.get(r.stop.id)?.status).toBe('stopped');
+    expect(gone).toEqual([SES]);
+  });
+
+  it('Claude com gone não sai por isso (só agy)', async () => {
+    const { StopService } = await import('../spawn/stop');
+    const gone: string[] = [];
+    const stop = new StopService({ onGone: (sid) => gone.push(sid) });
+    stop.poll();
+    const r = stop.submit(SES);
+    if (!('stop' in r)) throw new Error('sem pedido');
+    stop.poll();
+    stop.ack({ results: [{ id: r.stop.id, ok: false, error: 'x', gone: true }] });
+    expect(stop.get(r.stop.id)?.status).toBe('failed');
+    expect(gone).toEqual([]);
+  });
+});
