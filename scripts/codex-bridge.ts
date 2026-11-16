@@ -31,7 +31,7 @@ import { createWhisperTranscriber, findWhisper, type Transcriber } from '../serv
 import { checkFile, insideKnownFolder, tempRoots } from '../server/deliveries/files';
 import { discoverClaudeDirs } from '../server/accounts/detect';
 import { HOST_WAIT_MS } from '../server/host-wait';
-import { stopAgySession, stopSession, type HostStopDeps, type StopResult } from '../server/spawn/stop';
+import { findAgyProcess, stopAgySession, stopSession, type HostStopDeps, type StopResult } from '../server/spawn/stop';
 import { createGateReader, readPipelinePending } from '../server/pipeline/status';
 import { readEnvValue } from '../server/remote/envfile';
 
@@ -105,24 +105,47 @@ export function findAgyBin(env = process.env): string | undefined {
   return undefined;
 }
 
-export function findTmuxTarget(sessionId: string, folder?: string): string | undefined {
+/**
+ * O pane do tmux onde roda o agy interativo da conversa `sessionId` (o agy do "Novo agente" do Habblaud), ou o motivo.
+ * Acha o processo pela conversa (o mesmo do Encerrar: nunca um agy headless do runner) e sobe pelos pais até o
+ * processo raiz de um pane. Nunca escolhe por pasta nem por "a única sessão": isso entregava em outro agente.
+ */
+export function findTmuxTarget(
+  sessionId: string,
+  deps: { findAgy?: (id: string) => { pid: number } | { error: string }; panes?: () => string; parentOf?: (pid: number) => number | undefined } = {},
+): { target: string } | { error: string } {
+  const agy = (deps.findAgy ?? findAgyProcess)(sessionId);
+  if ('error' in agy) return { error: tr('{0} (fases do runner, em modo headless, não recebem mensagens)', [agy.error]) };
+  let out = '';
   try {
-    const out = execFileSync('tmux', ['list-panes', '-a', '-F', '#{session_name}\t#{pane_current_path}'], { encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'] });
-    const lines = out.trim().split('\n').filter(Boolean);
-    for (const line of lines) {
-      const [name] = line.split('\t');
-      if (name && sessionId && name.includes(sessionId.slice(0, 8))) return name;
-    }
-    if (folder) {
-      for (const line of lines) {
-        const [name, path] = line.split('\t');
-        if (path === folder || path.startsWith(folder)) return name;
-      }
-    }
-    const agySessions = lines.map((l) => l.split('\t')[0]).filter((n) => n.startsWith('habblaud-agy-'));
-    if (agySessions.length === 1) return agySessions[0];
-  } catch {}
-  return undefined;
+    out = (deps.panes ?? (() => execFileSync('tmux', ['list-panes', '-a', '-F', '#{pane_id}\t#{pane_pid}'], { encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'] })))();
+  } catch {
+    return { error: tr('tmux sem sessões neste computador') };
+  }
+  const panes = new Map<number, string>();
+  for (const line of out.trim().split('\n')) {
+    const [id, pid] = line.split('\t');
+    if (id && /^%\d+$/.test(id) && /^\d+$/.test(pid ?? '')) panes.set(Number(pid), id);
+  }
+  const parentOf = deps.parentOf ?? parentPid;
+  let pid: number | undefined = agy.pid;
+  for (let i = 0; pid && pid > 1 && i < 32; i++) {
+    const pane = panes.get(pid);
+    if (pane) return { target: pane };
+    pid = parentOf(pid);
+  }
+  return { error: tr('o agy dessa conversa não está num terminal tmux') };
+}
+
+/** PID do pai (campo 4 de /proc/<pid>/stat, depois do nome entre parênteses). */
+function parentPid(pid: number): number | undefined {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const ppid = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1]);
+    return Number.isInteger(ppid) && ppid > 0 ? ppid : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -219,16 +242,16 @@ export async function antigravityMessageRound(post: Post, log: (line: string) =>
     const id = typeof r?.id === 'string' ? r.id : '';
     const text = typeof r?.text === 'string' ? r.text : '';
     const sessionId = typeof r?.sessionId === 'string' ? r.sessionId : '';
-    const folder = typeof r?.folder === 'string' ? r.folder : undefined;
     if (!id || !text) continue;
-    const target = findTmuxTarget(sessionId, folder);
-    if (!target) {
-      const result = { id, ok: false, error: tr('sessão tmux do agy não encontrada') };
+    const found = findTmuxTarget(sessionId);
+    if ('error' in found) {
+      const result = { id, ok: false, error: found.error };
       results.push(result);
       await post('/api/antigravity/bridge/ack', { results: [result] });
-      log(tr('✗ agy: sessão tmux não encontrada para {0}', [sessionId.slice(0, 8)]));
+      log(tr('✗ agy {0}: {1}', [sessionId.slice(0, 8), found.error]));
       continue;
     }
+    const target = found.target;
     try {
       execFileSync('tmux', ['send-keys', '-t', target, '-l', text]);
       execFileSync('tmux', ['send-keys', '-t', target, 'Enter']);

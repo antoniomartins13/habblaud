@@ -153,6 +153,7 @@ function isLocalOnlyPath(path: string): boolean {
     path === '/api/mod/inbox' ||
     path === '/api/mod/inbox/ack' ||
     path.startsWith('/api/codex/') ||
+    path.startsWith('/api/antigravity/bridge/') ||
     path.startsWith('/api/host/')
   );
 }
@@ -166,7 +167,9 @@ function isMessagesPath(path: string): boolean {
     path === '/api/codex/bridge/poll' ||
     path === '/api/codex/bridge/ack' ||
     path === '/api/opencode/bridge/poll' ||
-    path === '/api/opencode/bridge/ack'
+    path === '/api/opencode/bridge/ack' ||
+    path === '/api/antigravity/bridge/poll' ||
+    path === '/api/antigravity/bridge/ack'
   );
 }
 
