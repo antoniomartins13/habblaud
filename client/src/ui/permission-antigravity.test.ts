@@ -21,7 +21,6 @@ describe('cartão de permissão do Antigravity', () => {
 
   it('os outros provedores não mudam', () => {
     expect(permissionOptions({ provider: 'codex' }, { kind: 'main' }).reasonRequired).toBe(true);
-    expect(permissionOptions({ provider: 'opencode', tool: 'bash' }, { kind: 'main' }).reasonRequired).toBe(true);
     expect(permissionOptions({ suggestions }, { kind: 'main' })).toMatchObject({ always: true, interrupt: true, reasonRequired: false });
   });
 });

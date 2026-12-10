@@ -22,9 +22,9 @@ describe('cartão do Antigravity com números', () => {
   const meters = card.all('ui-meter');
 
   it('não mostra a barra de 5h; só a semanal, com o nome da cota inteiro nas duas formas do rótulo', () => {
-    const [five, wk] = meters as [(typeof meters)[number], (typeof meters)[number]];
-    expect(five.visible).toBe(false);
-    expect(wk.visible).toBe(true);
+    const shown = meters.filter((m) => m.visible);
+    expect(shown).toHaveLength(1);
+    const wk = shown[0]!;
     expect(wk.one('ui-meter__label-long').textContent).toBe('Gemini');
     expect(wk.one('ui-meter__label-short').textContent).toBe('Gemini');
     expect(wk.one('ui-meter__pct').textContent).toBe('17%');
@@ -55,7 +55,7 @@ describe('cartão do Antigravity com números', () => {
   it('as cotas semanais são medidas contra a janela de uma semana, não a de 5 h (leitura de 6 h atrás sem reinício informado segue valendo)', () => {
     const old = { source: 'antigravity' as const, fetchedAt: NOW - 6 * HOUR, sevenDay: { utilization: 25 }, labels: { sevenDay: 'Gemini' }, extra: [{ label: '3p', window: { utilization: 60 } }] };
     const [c] = renderCards([agy({ usage: old, usageStatus: 'stale' })], NOW);
-    expect(c!.all('ui-meter')[1]!.one('ui-meter__pct').textContent).toBe('25%');
+    expect(c!.all('ui-meter').filter((m) => m.visible)[0]!.one('ui-meter__pct').textContent).toBe('25%');
     const rows = tipRows(c!);
     expect(rows.find(([k]) => k === 'Gemini (semana)')?.[1]).toBe('25% usado');
     expect(rows.find(([k]) => k === '3p (semana)')?.[1]).toBe('60% usado');

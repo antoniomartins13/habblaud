@@ -1,16 +1,18 @@
 // Rotas da API (/api/*). Respostas JSON; rotas desconhecidas -> 404 JSON.
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { NAME_MAX, parseAppearanceParts, parseCharacterName, parseSeed } from '../../shared/appearance';
+import type { ProjectSize } from '../../shared/projects';
 import type { AccessInfo, AgentInfo, ModSummary, OfficeSnapshot, SourceInfo, UpdateStatus } from '../../shared/types';
 import type { AccountsService } from '../accounts/service';
-import { handleCodexEvent } from '../codex/http';
+import { type CodexHookAuth, handleCodexEvent, verifyHookCall } from '../codex/http';
+import { createProofChecker } from '../codex/key';
+import { handleExternalEvent } from '../external/http';
 import { handleAntigravityEvent } from '../antigravity/http';
-import { handleOpencodeEvent } from '../opencode/http';
 import type { DayStatsService } from '../history/daystats';
 import type { Office } from '../model/office';
 import type { CodexLive } from '../sources/codex/live';
+import type { ExternalLive } from '../sources/external/source';
 import type { AntigravityLive } from '../sources/antigravity/live';
-import type { OpencodeLive } from '../sources/opencode/live';
 import type { SessionLookup } from '../sources/source';
 import { isJsonContentType, isLoopbackHost, hostAllowed } from './guard';
 import type { RemoteFeature } from './remote';
@@ -48,9 +50,12 @@ export interface ApiDeps {
   timeline?: (req: IncomingMessage, res: ServerResponse, url: URL) => boolean;
   /**
    * Rotas de /api/permissions (responder pelo escritório, server/permissions/http.ts). Só existem com bind
-   * local (ServerConfig.terminal); a trava do Host local é conferida aqui antes de chamá-las.
+   * local (ServerConfig.terminal); a trava do Host local é conferida aqui antes de chamá-las. `codexHook` é a guarda
+   * das chamadas do hook do Codex, a mesma de POST /api/codex/events (um conjunto só de nonces): só as chamadas do hook
+   * do Codex (provider 'codex') conferem com verifyHookCall (codex/http.ts) e recusam 'denied' com 403. As do hook do
+   * Claude nunca: no Docker elas também chegam pelo gateway e sem prova, e seguem só a trava de sempre.
    */
-  permissions?: (req: IncomingMessage, res: ServerResponse, path: string) => void;
+  permissions?: (req: IncomingMessage, res: ServerResponse, path: string, codexHook: CodexHookAuth) => void;
   /**
    * Rotas das mensagens pelo escritório (/api/messages, a caixa de entrada do plugin em /api/mod/inbox e a do auxiliar
    * do Codex em /api/codex/bridge/*, server/messages/http.ts). Só existem com ServerConfig.messages (a trava do
@@ -64,10 +69,20 @@ export interface ApiDeps {
   pty?: (req: IncomingMessage, res: ServerResponse, path: string) => void;
   /**
    * Fonte do Codex ao vivo: recebe os eventos dos hooks do Codex (POST /api/codex/events, server/codex/http.ts). Sem
-   * ela a rota responde {ok: false}. Só com Host local e, fora do Docker, conexão pelo loopback (os eventos só observam:
-   * não dependem da trava do terminal).
+   * ela a rota responde {ok: false}. Só com Host local e a guarda do hook (verifyHookCall: pelo loopback ou, no Docker,
+   * com nonce e prova da chave local do hook); os eventos só observam: não dependem da trava do terminal.
    */
   codexLive?: CodexLive;
+  /**
+   * Agentes externos (ferramentas sem suporte próprio, ex.: Grok): recebe POST /api/external/events
+   * (server/external/http.ts). Ausente (HABBLAUD_EXTERNAL=0) = a rota responde 404. Mesma trava dos eventos do Codex.
+   */
+  externalLive?: ExternalLive;
+  /**
+   * Chave local do hook do Codex (server/codex/key.ts): fora do Docker, ~/.habblaud/codex-hook.key; no Docker, o arquivo
+   * que o docker:up monta. Sem ela, nenhuma chamada do hook vinda de fora do loopback é aceita.
+   */
+  codexHookKey?: Buffer;
   /** Novo agente pelo escritório (/api/spawn e, para o auxiliar do host, /api/host/spawn/*; server/spawn/spawn.ts). */
   spawn?: SpawnService;
   /** Encerrar sessões pelo escritório com o Habblaud no Docker (spawn/stop.ts); ausente = desligado. */
@@ -87,24 +102,17 @@ export interface ApiDeps {
   /** Quem lê os arquivos das entregas (e, para o auxiliar do host, /api/host/files/*; deliveries/fetcher.ts). */
   files?: FileFetcher;
   /**
-   * Eventos do plugin do OpenCode (POST /api/opencode/events, server/opencode/http.ts): a rota só existe com
-   * `opencodeEvents` (HABBLAUD_OPENCODE ligado; 404 sem ele). `opencodeLive` é a fonte do OpenCode, que pode faltar (sem
-   * opencode.db ou sem node:sqlite): o plugin continua mandando e a rota responde {ok: false}. Mesma trava do Codex.
-   */
-  opencodeEvents?: boolean;
-  opencodeLive?: OpencodeLive;
-  /**
    * Eventos do hook do Antigravity (POST /api/antigravity/events, server/antigravity/http.ts): a rota só existe com
-   * `antigravityEvents` (HABBLAUD_ANTIGRAVITY ligado; 404 sem ele). Mesma trava do Codex e do OpenCode.
+   * `antigravityEvents` (HABBLAUD_ANTIGRAVITY ligado; 404 sem ele). Mesma trava do Codex.
    */
   antigravityEvents?: boolean;
   antigravityLive?: AntigravityLive;
-  /** Libera as perguntas do OpenCode ainda abertas no escritório (cartão) de uma sessão: chamada em question.replied/rejected. */
-  releaseOpencodeQuestions?: (sessionId: string) => void;
   /** Host names explicitamente permitidos em HABBLAUD_ALLOWED_HOSTS (ex: Tailscale do notebook). */
   allowedHosts?: ReadonlySet<string>;
   /** Renomeia a sala (POST /api/rooms/rename {id, name}; vazio volta ao padrão). Devolve o nome em uso, ou undefined se a sala não existe. */
   renameRoom?: (id: string, name: string) => string | undefined;
+  /** Tamanho dos projetos com sala aberta, para a cidade dos projetos (GET /api/projects; projects/sizes.ts). */
+  projects?: () => Promise<ProjectSize[]>;
   /** Estatísticas do "Meu dia" (GET /api/stats, http/stats.ts). */
   stats?: DayStatsService;
   /** Verificação de versão nova no GitHub (GET /api/updates, POST /api/updates/check; updates/checker.ts). */
@@ -122,6 +130,13 @@ export interface ApiDeps {
    * local com Host local: pela porta do celular, nem com login (403 `local_only`).
    */
   world?: (req: IncomingMessage, res: ServerResponse, url: URL) => void;
+  /**
+   * Rotas das notificações push (/api/push/*, server/push/routes.ts). Ausente = HABBLAUD_PUSH=0 ou sem chave VAPID:
+   * 404 em todas, e a página não mostra a seção. `allowed` leva a trava desta porta já conferida aqui (nenhum arquivo
+   * de server/push/ lê o cabeçalho Host): na porta local, Host loopback; na remota, o login que o gate conferiu —
+   * receber avisos é o que a página remota já faz pelo SSE, então não há recurso novo em HABBLAUD_REMOTE_ALLOW.
+   */
+  push?: (req: IncomingMessage, res: ServerResponse, url: URL, allowed: boolean) => boolean;
 }
 
 /** GET /api/agents/:id/terminal (ids nunca contêm '/'). */
@@ -154,6 +169,7 @@ function isLocalOnlyPath(path: string): boolean {
     path === '/api/mod/inbox/ack' ||
     path.startsWith('/api/codex/') ||
     path.startsWith('/api/antigravity/bridge/') ||
+    path.startsWith('/api/external/') ||
     path.startsWith('/api/host/')
   );
 }
@@ -166,12 +182,8 @@ function isMessagesPath(path: string): boolean {
     path === '/api/mod/inbox/ack' ||
     path === '/api/codex/bridge/poll' ||
     path === '/api/codex/bridge/ack' ||
-    path === '/api/opencode/bridge/poll' ||
-    path === '/api/opencode/bridge/ack' ||
     path === '/api/antigravity/bridge/poll' ||
-    path === '/api/antigravity/bridge/ack' ||
-    path === '/api/host/msgfiles/poll' ||
-    path === '/api/host/msgfiles/ack'
+    path === '/api/antigravity/bridge/ack'
   );
 }
 
@@ -298,6 +310,7 @@ export function modSummary(
 export function createApiHandler(deps: ApiDeps): (req: IncomingMessage, res: ServerResponse, url: URL) => boolean {
   const { office, hub, accounts } = deps;
   const terminals = deps.terminal ? deps.terminals : undefined;
+  const codexHook: CodexHookAuth = { key: deps.codexHookKey, check: createProofChecker(deps.codexHookKey), inDocker: deps.inDocker };
 
   const isRemote = (req: IncomingMessage): boolean => !!deps.remote?.is(req);
   /**
@@ -389,6 +402,14 @@ export function createApiHandler(deps: ApiDeps): (req: IncomingMessage, res: Ser
       } else deps.world(req, res, url);
       return true;
     }
+    if (path === '/api/push' || path.startsWith('/api/push/')) {
+      if (!deps.push) {
+        req.resume();
+        sendJson(res, 404, { error: tr('rota desconhecida') });
+        return true;
+      }
+      return deps.push(req, res, url, isRemote(req) || isLoopbackHost(req.headers.host));
+    }
     if (path === '/api/stream') {
       if (method !== 'GET') methodNotAllowed(res, 'GET');
       else hub.attach(req, res);
@@ -415,8 +436,8 @@ export function createApiHandler(deps: ApiDeps): (req: IncomingMessage, res: Ser
           pty: !!deps.pty && !remote,
           messages: !!deps.messages && (!remote || trusted(req, 'messages')),
           codexEvents: !!deps.codexLive,
-          ...(deps.opencodeEvents ? { opencodeEvents: true, opencodeSource: !!deps.opencodeLive } : {}),
           ...(deps.antigravityEvents ? { antigravityEvents: true, antigravitySource: !!deps.antigravityLive } : {}),
+          externalEvents: !!deps.externalLive,
           updates: updatesSummary(deps.updates?.status()),
           sources: deps.sources(),
           accounts: accounts.allEntries().map((a) =>
@@ -488,7 +509,7 @@ export function createApiHandler(deps: ApiDeps): (req: IncomingMessage, res: Ser
       } else if (!trusted(req, 'permissions')) {
         sendJson(res, 403, { error: denied(req, tr('pedidos de permissão só são respondidos pelo próprio computador (http://localhost ou http://127.0.0.1)')) });
       } else {
-        deps.permissions(req, res, path);
+        deps.permissions(req, res, path, codexHook);
       }
       return true;
     }
@@ -521,13 +542,21 @@ export function createApiHandler(deps: ApiDeps): (req: IncomingMessage, res: Ser
       return true;
     }
     if (path === '/api/codex/events') {
-      // Eventos dos hooks do Codex: só observam, mas só valem vindos do próprio computador. Fora do Docker o hook
-      // sempre conecta pelo loopback (o Host sozinho um cliente da rede consegue imitar); no Docker ele chega pela porta
-      // publicada, com o endereço do gateway.
+      // Eventos dos hooks do Codex: só observam, mas só valem vindos do próprio computador. O Host sozinho um cliente da
+      // rede consegue imitar: fora do Docker o hook sempre conecta pelo loopback; no Docker ele chega pela porta
+      // publicada, com o endereço do gateway, e só vale com nonce e prova da chave local do hook (verifyHookCall).
+      if (method !== 'POST') methodNotAllowed(res, 'POST');
+      else if (!trusted(req) || verifyHookCall(req, res, codexHook) === 'denied') {
+        sendJson(res, 403, { error: denied(req, tr('eventos do Codex só são aceitos pelo próprio computador (http://localhost ou http://127.0.0.1; no Docker, com a prova da chave do hook)')) });
+      } else handleCodexEvent(req, res, { live: deps.codexLive, entries: () => accounts.entriesOf('codex') }).catch((err) => fail(res, err));
+      return true;
+    }
+    if (path === '/api/external/events') {
+      // Eventos de agentes externos: como os do Codex, só valem vindos do próprio computador.
       if (method !== 'POST') methodNotAllowed(res, 'POST');
       else if (!trusted(req) || (!deps.inDocker && !isLoopbackAddress(req.socket.remoteAddress))) {
-        sendJson(res, 403, { error: denied(req, tr('eventos do Codex só são aceitos pelo próprio computador (http://localhost ou http://127.0.0.1)')) });
-      } else handleCodexEvent(req, res, { live: deps.codexLive, entries: () => accounts.entriesOf('codex') }).catch((err) => fail(res, err));
+        sendJson(res, 403, { error: denied(req, tr('eventos de agentes externos só são aceitos pelo próprio computador (http://localhost ou http://127.0.0.1)')) });
+      } else handleExternalEvent(req, res, deps.externalLive).catch((err) => fail(res, err));
       return true;
     }
     if (path === '/api/spawn' || path.startsWith('/api/spawn/')) {
@@ -754,14 +783,6 @@ export function createApiHandler(deps: ApiDeps): (req: IncomingMessage, res: Ser
       }
       return true;
     }
-    if (path === '/api/opencode/events' && deps.opencodeEvents) {
-      // Eventos do plugin do OpenCode: só observam, mas só valem vindos do próprio computador (mesma trava do Codex).
-      if (method !== 'POST') methodNotAllowed(res, 'POST');
-      else if (!isLoopbackHost(req.headers.host) || (!deps.inDocker && !isLoopbackAddress(req.socket.remoteAddress))) {
-        sendJson(res, 403, { error: tr('eventos do OpenCode só são aceitos pelo próprio computador (http://localhost ou http://127.0.0.1)') });
-      } else handleOpencodeEvent(req, res, { live: deps.opencodeLive, releaseQuestions: deps.releaseOpencodeQuestions }).catch((err) => fail(res, err));
-      return true;
-    }
     if (path === '/api/antigravity/events' && deps.antigravityEvents) {
       // Eventos do hook do Antigravity: só observam, mas só valem vindos do próprio computador (mesma trava do Codex).
       if (method !== 'POST') methodNotAllowed(res, 'POST');
@@ -815,6 +836,12 @@ export function createApiHandler(deps: ApiDeps): (req: IncomingMessage, res: Ser
             sendJson(res, 200, { name });
           })
           .catch((err) => fail(res, err));
+      return true;
+    }
+    if (path === '/api/projects') {
+      if (!isRead) methodNotAllowed(res, 'GET');
+      else if (!deps.projects) sendJson(res, 200, { projects: [] });
+      else deps.projects().then((projects) => sendJson(res, 200, { projects }), (err) => fail(res, err));
       return true;
     }
     if (path === '/api/stats' || path.startsWith('/api/stats/')) {

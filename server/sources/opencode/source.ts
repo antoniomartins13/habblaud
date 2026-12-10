@@ -1,555 +1,582 @@
-// Fonte de agentes do OpenCode (AgentSource 'opencode', ver sources/source.ts). Camada 1, sem instalar nada: lê o
-// opencode.db (SQLite, somente leitura, ver files.ts) a cada segundo e alimenta o Office. O `fs.watch` em
-// opencode.db-wal é só um empurrão para o ciclo rodar antes; a verdade vem do polling (como na CodexSource).
+// Fonte de agentes do OpenCode (AgentSource 'opencode', ver sources/source.ts): observa o servidor `opencode serve` (API
+// v2) pelo SSE /api/event e, no boot, pelos GETs de sessões ativas e recentes. Cada sessão vira um agente:
+// - principal, na sala da pasta dela (location.directory), enquanto está rodando ou teve atividade nos últimos RECENT_MS;
+// - subagente da sessão mãe, quando tem parentID: entra enquanto trabalha e entrega (📦) ao terminar;
+// - subagente de uma sessão do Claude Code, quando metadata.ocgo.thread é o id de uma sessão do Claude presente no
+//   escritório: o mesmo que um subagente nativo (entra, trabalha, entrega). Sem essa sessão, vira principal normal.
+// O vínculo (principal ou subagente, e de quem) é decidido quando a sessão entra; depois só muda de presença.
 //
-// Presença: a sessão aparece enquanto `time_updated` estiver nos últimos 30 min e `time_archived` for nulo; some no
-// ciclo seguinte ao deixar de valer. `parent_id` de uma sessão mostrada faz dela subagente do pai. Status: a última
-// mensagem do assistente sem `time.completed` = trabalhando; senão ocioso. Atividade: a última parte (`tool` pelo nome
-// e `state.title`; nunca o conteúdo). Sala: `session.directory`, ou `project.worktree` se vier vazio.
-import { watch, type FSWatcher } from 'node:fs';
-import type { Activity, AgentStatus, SourceInfo, TaskItem } from '../../../shared/types';
-import { describeTool, SPECIAL } from '../../../shared/activity';
+// Servidor fora do ar (é sob demanda e desliga sozinho depois de 30 min sem sessão ocupada): a fonte tenta de novo com
+// backoff, avisa uma vez por queda e, depois de OFFLINE_GRACE_MS, os agentes dela somem (como sessão fechada). Ao voltar,
+// o boot refaz o escritório. A fonte só lê (GET e /api/event): nunca manda prompt, comando ou permissão.
+//
+// Limites conhecidos: uma sessão ociosa há mais de RECENT_MS sai do escritório até voltar a trabalhar; um vínculo com o
+// Claude Code só é visto se a sessão do Claude já estiver no escritório quando a sessão do OpenCode entra.
+import type { AgentStats, SourceInfo } from '../../../shared/types';
+import { tr } from '../../../shared/i18n';
+import type { OpenCodeConfig } from '../../config';
 import type { AccountsService } from '../../accounts/service';
 import { errMsg, log } from '../../log';
 import type { Office } from '../../model/office';
+import { SPECIAL } from '../../../shared/activity';
 import type { AgentSource } from '../source';
-import { SESSION_ID_RE, type OpencodeEvent, type OpencodeLive } from './live';
-import { describeOpencodePart, describeOpencodeTool } from './activity';
-import { DB_FILE, inSnapshot, lastMessage, lastPart, listSessions, openDb, pendingQuestion, todos, type OcDb, type OcSession, type OpenOptions } from './files';
+import { describeOpenCodeTool } from './activity';
+import { OpenCodeClient, OpenCodeHttpError, OpenCodeStallError, readSse, type OpenCodeSessionInfo } from './client';
 
-/** Sessão sem escrita há mais que isto (ou arquivada) sai do escritório. */
-export const PRESENCE_MS = 30 * 60_000;
-const ACCOUNT_ID = 'opencode';
-const ACCOUNT_COLOR = '#35b7a5';
-const MAIN_ROLE = 'Agente principal (OpenCode)';
-const SUB_ROLE = 'Subagente (OpenCode)';
-const MAX_DEPTH = 8;
-/** Depois de um evento ao vivo, o ciclo de leitura não o desfaz por este tempo (o banco costuma chegar um pouco depois); passado isso, o banco manda. */
-export const LIVE_HOLD_MS = 3_000;
-const TITLE_MAX = 200;
-/** Uma pergunta sem question.replied, question.rejected nem session.idle some daqui a este tempo (OQ-06). */
-export const QUESTION_TTL_MS = 30 * 60_000;
-/** Motivo mostrado no cartão enquanto o agente espera a resposta de uma pergunta. */
-const WAIT_QUESTION = 'responder uma pergunta';
+/** Sessão sem atividade e parada há mais que isto sai do escritório. */
+export const RECENT_MS = 30 * 60_000;
+/** Servidor fora do ar por mais que isto: os agentes da fonte somem. */
+export const OFFLINE_GRACE_MS = 15_000;
+/** Intervalo da varredura (sessões que envelheceram saem; atividade parada volta ao "pensando"). */
+export const SWEEP_MS = 10_000;
+/** Espera entre tentativas de reconexão: cresce de RETRY_MIN_MS até RETRY_MAX_MS. */
+export const RETRY_MIN_MS = 1_000;
+export const RETRY_MAX_MS = 30_000;
+/** Stream de eventos sem nenhum byte por tanto tempo: conexão morta, refaz. */
+export const STALL_MS = 120_000;
+/** Sessões mais novas pedidas no boot. */
+const RECENT_LIMIT = 100;
+/** Profundidade máxima ao resolver pais (sessão sob sessão sob sessão...). */
+const MAX_DEPTH = 4;
 
-/** Pergunta do OpenCode (ferramenta `question`) ainda sem resposta. `id` vazio = o evento não trouxe um. */
-interface PendingQuestion {
-  id: string;
-  since: number;
+const MAIN_ROLE = tr('Agente principal (OpenCode)');
+const SUB_ROLE = tr('Subagente (OpenCode)');
+
+/** Tempos da fonte (os padrões são os de produção; os testes encurtam). */
+export interface OpenCodeTiming {
+  recentMs: number;
+  graceMs: number;
+  sweepMs: number;
+  retryMinMs: number;
+  retryMaxMs: number;
+  stallMs: number;
 }
 
-const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
-
-/** `questions` do OpenCode como o AskUserQuestion do Claude as descreve (`multiple` vira `multiSelect`). */
-function askInput(raw: unknown): { questions: unknown[] } {
-  const list = Array.isArray(raw) ? raw.slice(0, 100) : [];
-  return { questions: list.map((q) => (isObj(q) ? { question: q.question, header: q.header, options: q.options, multiSelect: q.multiple === true } : q)) };
-}
-
-export interface OpencodeSourceOptions {
+export interface OpenCodeSourceOptions {
   accounts: AccountsService;
   office: Office;
-  /** Pasta de dados do OpenCode (onde fica o opencode.db). */
-  dir: string;
+  config: OpenCodeConfig;
   now?: () => number;
-  pollMs?: number;
-  /** Desliga o fs.watch (testes). */
-  watch?: boolean;
-  /** Troca do import de node:sqlite (testes). */
-  importer?: OpenOptions['importer'];
-  /** De quanto em quanto tempo conferir se o opencode.db já existe (padrão 5 s). */
-  waitMs?: number;
+  fetch?: typeof fetch;
+  timing?: Partial<OpenCodeTiming>;
 }
 
-interface Tracker {
+/** Uma sessão do OpenCode conhecida pela fonte (dentro ou fora do escritório). */
+interface Track {
+  /** sessionID do OpenCode. */
+  id: string;
+  /** Id no Office. */
   key: string;
-  sessionId: string;
-  kind: 'main' | 'sub';
-  parentKey?: string;
-  inOffice: boolean;
-  /** Subagente que já entregou (ocioso). */
-  subDone: boolean;
-  status: AgentStatus;
-  lastActivityId?: string;
-  /** Até quando o status vindo de um evento vale sobre o banco. */
-  liveUntil?: number;
-  /** Título e tarefas do último ciclo / do último todo.updated (este vale até `tasksUntil`). */
+  directory: string;
+  parentID?: string;
+  /** metadata.ocgo.thread: id de uma sessão do Claude Code. */
+  thread?: string;
   title?: string;
-  liveTasks?: TaskItem[];
-  tasksUntil?: number;
-  /** Pergunta do OpenCode esperando resposta: segura o `waiting` sobre o banco até responder, idle ou QUESTION_TTL_MS. */
-  pendingQuestion?: PendingQuestion;
-  /** Id da pergunta vista só no banco (sem o plugin) enquanto ela segue pendente; some quando o banco deixa de mostrá-la. */
-  diskQuestionId?: string;
+  model?: string;
+  createdAt: number;
+  /** Última notícia da sessão (epoch ms): atualização do boot ou de um evento. */
+  lastAt: number;
+  running: boolean;
+  inOffice: boolean;
+  /** Chave do dono quando entrou como subagente; ausente = principal. */
+  ownerKey?: string;
+  stats: AgentStats;
+  /** Chamadas de ferramenta em andamento: id da chamada → nome. */
+  calls: Map<string, string>;
 }
 
-const depthOf = (row: OcSession, byId: Map<string, OcSession>): number => {
-  let depth = 0;
-  for (let p = row.parentId; p && byId.has(p) && depth < MAX_DEPTH; p = byId.get(p)!.parentId) depth++;
-  return depth;
-};
+type State = 'starting' | 'online' | 'offline';
 
-/** Primeira letra de atalho livre (não repete as das outras contas). */
-function freeShort(taken: readonly string[]): string {
-  const used = new Set(taken.map((s) => s.toUpperCase()));
-  return ['O', 'P', 'Q', 'U', 'V', 'W'].find((c) => !used.has(c)) ?? 'O';
-}
-
-export class OpencodeSource implements AgentSource, OpencodeLive {
+export class OpenCodeSource implements AgentSource {
   readonly provider = 'opencode' as const;
-  private db: OcDb | undefined;
-  private accountId = ACCOUNT_ID;
-  private trackers = new Map<string, Tracker>();
-  private timer: ReturnType<typeof setInterval> | null = null;
-  private kick: ReturnType<typeof setTimeout> | null = null;
-  private watcher: FSWatcher | null = null;
-  private waiter: ReturnType<typeof setInterval> | null = null;
-  private attaching = false;
-  private lastPollAt = 0;
-  private diskSeq = 0;
-  private stopped = false;
+  private readonly accountId: string;
+  private readonly client: OpenCodeClient;
   private readonly now: () => number;
+  private readonly timing: OpenCodeTiming;
+  private readonly tracks = new Map<string, Track>();
+  private readonly pendingFetch = new Set<string>();
+  private state: State = 'starting';
+  private error?: string;
+  private retryWait: number;
+  private stopped = false;
+  private abort: AbortController | null = null;
+  private wake: { timer: ReturnType<typeof setTimeout>; resolve: () => void } | null = null;
+  private graceTimer: ReturnType<typeof setTimeout> | null = null;
+  private sweepTimer: ReturnType<typeof setInterval> | null = null;
+  private firstTry: Promise<void> = Promise.resolve();
+  private markFirstTry: () => void = () => undefined;
 
-  constructor(private readonly opts: OpencodeSourceOptions) {
+  constructor(private readonly opts: OpenCodeSourceOptions) {
     this.now = opts.now ?? Date.now;
+    this.timing = { recentMs: RECENT_MS, graceMs: OFFLINE_GRACE_MS, sweepMs: SWEEP_MS, retryMinMs: RETRY_MIN_MS, retryMaxMs: RETRY_MAX_MS, stallMs: STALL_MS, ...opts.timing };
+    this.retryWait = this.timing.retryMinMs;
+    this.client = new OpenCodeClient({ url: opts.config.url, password: opts.config.password, fetch: opts.fetch });
+    // Uma conta por servidor (sem uso nem plano: o OpenCode não tem limite de plano que a fonte leia).
+    const [entry] = opts.accounts.setProviderAccounts('opencode', [
+      { dir: opts.config.url, detected: { id: 'opencode', configDir: opts.config.url, short: 'O', name: 'OpenCode', color: '#5ab0a0' } },
+    ]);
+    this.accountId = entry.id;
   }
 
-  /**
-   * Abre o banco e liga o acompanhamento. Sem opencode.db: não faz nada e não loga. Sem `node:sqlite` (Node < 22.13):
-   * UMA linha no log e a fonte fica desligada; as outras seguem.
-   */
-  async start(): Promise<void> {
-    await this.attach();
-    if (!this.db && !this.stopped && !this.unsupported && !this.waiter) {
-      this.waiter = setInterval(() => void this.attach(), this.opts.waitMs ?? 5_000);
-      this.waiter.unref?.();
-    }
-  }
-
-  private unsupported = false;
-
-  private async attach(): Promise<void> {
-    if (this.attaching || this.db || this.stopped) return;
-    this.attaching = true;
-    try {
-      await this.open();
-    } catch (err) {
-      // O waiter chama sem await: uma rejeição aqui derrubaria o processo (unhandled rejection).
-      log.warnOnce(`opencode-attach:${errMsg(err)}`, `OpenCode: falha ao ligar a fonte do disco: ${errMsg(err)}`);
-    } finally {
-      this.attaching = false;
-    }
-  }
-
-  private async open(): Promise<void> {
-    const r = await openDb(this.opts.dir, {
-      importer: this.opts.importer,
-      onError: (e) => log.warnOnce(`opencode-read:${errMsg(e)}`, `OpenCode: falha ao ler o banco (${errMsg(e)}); tentando de novo no próximo ciclo.`),
-    });
-    if (r === 'missing') return;
-    if (r === 'unsupported') {
-      this.unsupported = true;
-      this.clearWaiter();
-      log.warn('OpenCode: o banco de sessões precisa do node:sqlite (Node 22.13 ou mais novo); a fonte do disco ficou desligada.');
-      return;
-    }
-    if (this.stopped) {
-      r.close();
-      return;
-    }
-    this.clearWaiter();
-    this.db = r;
-    // Daqui em diante nada deixa a fonte meio ligada: falha no registro da conta ou no primeiro ciclo é logada, e o
-    // timer e o watch ligam de qualquer jeito (os ciclos seguintes tentam de novo).
-    try {
-      this.registerAccount();
-    } catch (err) {
-      log.warnOnce(`opencode-account:${errMsg(err)}`, `OpenCode: falha ao registrar a conta: ${errMsg(err)}`);
-    }
-    this.opts.office.beginBoot();
-    try {
-      this.safePoll();
-    } finally {
-      this.opts.office.endBoot();
-    }
-    this.timer = setInterval(() => this.safePoll(), this.opts.pollMs ?? 1_000);
-    this.timer.unref?.();
-    if (this.opts.watch ?? true) this.watchWal();
-  }
-
-  private clearWaiter(): void {
-    if (this.waiter) clearInterval(this.waiter);
-    this.waiter = null;
+  /** Liga: a primeira tentativa (boot) termina antes de a promessa resolver; depois a fonte segue no ciclo de reconexão. */
+  start(): Promise<void> {
+    this.stopped = false;
+    this.firstTry = new Promise<void>((resolve) => (this.markFirstTry = resolve));
+    this.sweepTimer = setInterval(() => this.safeSweep(), this.timing.sweepMs);
+    this.sweepTimer.unref?.();
+    void this.run();
+    return this.firstTry;
   }
 
   stop(): void {
     this.stopped = true;
-    this.clearWaiter();
-    if (this.timer) clearInterval(this.timer);
-    if (this.kick) clearTimeout(this.kick);
-    this.timer = null;
-    this.kick = null;
-    try {
-      this.watcher?.close();
-    } catch {
-      // já fechado
+    this.abort?.abort();
+    this.abort = null;
+    if (this.sweepTimer) clearInterval(this.sweepTimer);
+    if (this.graceTimer) clearTimeout(this.graceTimer);
+    this.sweepTimer = null;
+    this.graceTimer = null;
+    if (this.wake) {
+      clearTimeout(this.wake.timer);
+      this.wake.resolve();
+      this.wake = null;
     }
-    this.watcher = null;
-    this.db?.close();
-    this.db = undefined;
+    this.markFirstTry();
   }
 
   sources(): SourceInfo[] {
-    if (!this.db) return [];
     let sessions = 0;
-    for (const t of this.trackers.values()) if (t.kind === 'main' && t.inOffice) sessions++;
-    return [{ label: this.accountId, provider: 'opencode', path: this.opts.dir, sessions, ok: true }];
+    for (const t of this.tracks.values()) if (t.inOffice && t.ownerKey === undefined) sessions++;
+    const info: SourceInfo = { label: this.accountId, provider: 'opencode', path: this.opts.config.url, sessions, ok: this.state === 'online' };
+    if (this.error && this.state !== 'online') info.error = this.error;
+    return [info];
   }
 
-  /** O OpenCode não guarda a conversa em arquivo de texto: sem terminal nem histórico nesta fonte. */
-  transcriptPathOf(_agentId: string): string | undefined {
+  /** Sem arquivo de transcript: o terminal desta fonte fica para depois (o parser padrão não se aplica). */
+  transcriptPathOf(_agentId: string): undefined {
     return undefined;
   }
 
-  private registerAccount(): void {
-    const claude = this.opts.accounts.entries();
-    const entries = this.opts.accounts.setProviderAccounts('opencode', [
-      {
-        dir: this.opts.dir,
-        detected: {
-          id: ACCOUNT_ID,
-          provider: 'opencode',
-          configDir: this.opts.dir,
-          short: freeShort(claude.map((e) => e.detected.short)),
-          name: 'OpenCode',
-          color: ACCOUNT_COLOR,
-        },
-      },
-    ]);
-    this.accountId = entries[0]?.id ?? ACCOUNT_ID;
-  }
+  // ---------------------------------------------------------------- conexão
 
-  /** Observa a pasta de dados só para adiantar o ciclo quando o WAL muda (o resto dos arquivos é ignorado). */
-  private watchWal(): void {
-    try {
-      this.watcher = watch(this.opts.dir, (_event, filename) => {
-        if (typeof filename === 'string' && filename.startsWith(DB_FILE)) this.schedule();
-      });
-      this.watcher.on('error', () => {
-        this.watcher?.close();
-        this.watcher = null;
-      });
-      this.watcher.unref?.();
-    } catch {
-      this.watcher = null; // o polling basta
-    }
-  }
-
-  private schedule(): void {
-    if (this.kick || this.stopped) return;
-    const wait = Math.max(60, 150 - (this.now() - this.lastPollAt));
-    this.kick = setTimeout(() => {
-      this.kick = null;
-      this.safePoll();
-    }, wait);
-    this.kick.unref?.();
-  }
-
-  private safePoll(): void {
-    try {
-      this.poll();
-    } catch (err) {
-      log.warnOnce(`opencode-poll:${errMsg(err)}`, `OpenCode: falha no ciclo de leitura: ${errMsg(err)}`);
-    }
-  }
-
-  /** Um ciclo: relê as sessões presentes e leva ao Office o que mudou. */
-  poll(): void {
-    const db = this.db;
-    if (!db) return;
-    inSnapshot(db, () => this.pollOnce(db));
-  }
-
-  /** O corpo do ciclo, todo dentro de uma transação de leitura (instantâneo único do banco). */
-  private pollOnce(db: OcDb): void {
-    const now = (this.lastPollAt = this.now());
-    const rows = listSessions(db, now - PRESENCE_MS);
-    const byId = new Map(rows.map((r) => [r.id, r]));
-    const ordered = rows.map((row) => ({ row, depth: depthOf(row, byId) })).sort((a, b) => a.depth - b.depth || a.row.id.localeCompare(b.row.id));
-    const seen = new Set<string>();
-    for (const { row } of ordered) {
-      const key = `opencode:${row.id}`;
+  private async run(): Promise<void> {
+    while (!this.stopped) {
+      const ac = new AbortController();
+      this.abort = ac;
       try {
-        if (this.sync(db, row, key, now)) seen.add(key);
+        await this.cycle(ac.signal);
       } catch (err) {
-        log.warnOnce(`opencode-session:${key}:${errMsg(err)}`, `OpenCode: sessão ${row.id}: ${errMsg(err)}`);
-        seen.add(key);
+        if (this.stopped) return;
+        this.offline(err);
+      } finally {
+        ac.abort();
+        this.abort = null;
       }
-    }
-    for (const [key, t] of [...this.trackers]) {
-      if (seen.has(key)) continue;
-      this.leave(t);
-      this.trackers.delete(key);
+      if (this.stopped) return;
+      await this.sleep(this.retryWait);
+      this.retryWait = Math.min(this.retryWait * 2, this.timing.retryMaxMs);
     }
   }
 
-  /** Sincroniza uma sessão; false = sem sala (não entra). */
-  private sync(db: OcDb, row: OcSession, key: string, now: number): boolean {
-    const cwd = row.directory.trim() || row.worktree?.trim() || '';
-    if (!cwd) return false;
-    const office = this.opts.office;
-    const msg = lastMessage(db, row.id, 'assistant');
-    const diskStatus: AgentStatus = msg && msg.completed === undefined ? 'working' : 'idle';
-    let status: AgentStatus = diskStatus;
 
-    let t = this.trackers.get(key);
-    if (t?.pendingQuestion && now - t.pendingQuestion.since >= QUESTION_TTL_MS) this.clearQuestion(t, 'answered');
-    // Um evento ao vivo recente vale sobre o banco, que ainda pode não ter alcançado (depois da janela, o banco manda).
-    if (t && t.inOffice && t.liveUntil !== undefined && now < t.liveUntil) status = t.status;
-    if (t && t.inOffice && !office.has(key)) t.inOffice = false; // saiu do escritório (período de graça encerrado)
-    if (t?.pendingQuestion) status = 'waiting'; // pergunta sem resposta: o banco (turno aberto) não a desfaz
-    // Sem o plugin: a última parte `question` ainda `running` com o turno do assistente aberto = esperando a resposta (OQ-07).
-    // Só se olha o banco para isso com o turno aberto: um `running` esquecido de turno encerrado não prende o `waiting`.
-    const diskQuestions = !t?.pendingQuestion && diskStatus === 'working' ? pendingQuestion(db, row.id) : undefined;
-    if (diskQuestions) status = 'waiting';
-    else if (t) t.diskQuestionId = undefined;
+  /** Uma conexão: confere o servidor, abre o stream, faz o boot e lê os eventos até a conexão cair (sempre lança). */
+  private async cycle(signal: AbortSignal): Promise<void> {
+    const info = await this.client.info();
+    const stream = await this.client.openEvents(signal);
+    await this.bootSnapshot();
+    this.online(info.version);
+    await readSse(stream, (ev) => this.onEvent(ev), this.timing.stallMs);
+    throw new Error(tr('o servidor fechou a conexão de eventos'));
+  }
+
+  /** Boot: as sessões ativas e as recentes, entre office.beginBoot e office.endBoot (sempre em par). */
+  private async bootSnapshot(): Promise<void> {
+    const office = this.opts.office;
+    office.beginBoot();
+    try {
+      const [activeIds, recent] = await Promise.all([this.client.activeIds(), this.client.recentSessions(RECENT_LIMIT)]);
+      const byId = new Map(recent.map((s) => [s.id, s]));
+      for (const id of activeIds) {
+        if (byId.has(id)) continue;
+        const s = await this.client.session(id);
+        if (s) byId.set(id, s);
+      }
+      this.applySnapshot(new Set(activeIds), [...byId.values()]);
+    } finally {
+      office.endBoot();
+    }
+  }
+
+  private applySnapshot(active: Set<string>, sessions: OpenCodeSessionInfo[]): void {
+    const now = this.now();
+    const seen = new Set<string>();
+    for (const s of sessions) {
+      if (s.time?.archived) continue;
+      const at = s.time?.updated ?? s.time?.created ?? now;
+      const running = active.has(s.id);
+      if (!running && now - at >= this.timing.recentMs) continue;
+      seen.add(s.id);
+      this.upsert(s, running, at);
+    }
+    // O que o servidor não devolve mais (apagado, ou envelhecido) sai.
+    for (const id of [...this.tracks.keys()]) if (!seen.has(id)) this.forget(id);
+    this.reconcileAll();
+  }
+
+  private online(version: string): void {
+    const was = this.state;
+    this.state = 'online';
+    this.error = undefined;
+    this.retryWait = this.timing.retryMinMs;
+    if (this.graceTimer) clearTimeout(this.graceTimer);
+    this.graceTimer = null;
+    if (was !== 'online') log.info(tr('OpenCode ({0}): conectado (versão {1}).', [this.opts.config.url, version]));
+    this.markFirstTry();
+  }
+
+  private offline(err: unknown): void {
+    const was = this.state;
+    this.state = 'offline';
+    this.error = describeError(err);
+    this.markFirstTry();
+    // Um aviso por queda (não a cada tentativa); os agentes somem só se a queda passar do prazo de graça.
+    if (was !== 'offline') log.warn(tr('OpenCode ({0}): sem resposta ({1}). Tentando de novo.', [this.opts.config.url, this.error]));
+    if (!this.graceTimer) {
+      this.graceTimer = setTimeout(() => {
+        this.graceTimer = null;
+        this.dropAll();
+      }, this.timing.graceMs);
+      this.graceTimer.unref?.();
+    }
+  }
+
+  private sleep(ms: number): Promise<void> {
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.wake = null;
+        resolve();
+      }, ms);
+      timer.unref?.();
+      this.wake = { timer, resolve };
+    });
+  }
+
+  /** Servidor caiu de vez: os agentes saem (subagentes entregam, como nas outras fontes ao sumir). */
+  private dropAll(): void {
+    const all = [...this.tracks.values()];
+    for (const t of all.filter((x) => x.ownerKey !== undefined)) this.leave(t);
+    for (const t of all) this.leave(t);
+    this.tracks.clear();
+  }
+
+  // ---------------------------------------------------------------- eventos ao vivo
+
+  private onEvent(raw: unknown): void {
+    const ev = asEnvelope(raw);
+    if (!ev) return;
+    const sid = str(ev.data.sessionID);
+    if (!sid) return;
+    if (ev.type === 'session.created') {
+      this.onCreated(sid, ev);
+      return;
+    }
+    if (ev.type === 'session.deleted') {
+      this.forget(sid);
+      return;
+    }
+    const t = this.tracks.get(sid);
     if (!t) {
-      const parentKey = row.parentId ? `opencode:${row.parentId}` : undefined;
-      const parent = parentKey ? this.trackers.get(parentKey) : undefined;
-      const isSub = !!parent && parent.inOffice;
-      t = { key, sessionId: row.id, kind: isSub ? 'sub' : 'main', parentKey: isSub ? parentKey : undefined, inOffice: false, subDone: false, status };
-      this.trackers.set(key, t);
+      if (ev.type === 'session.execution.started') void this.fetchUnknown(sid);
+      return;
     }
-
-    const showDisk = () => {
-      if (!diskQuestions || !t!.inOffice) return;
-      t!.diskQuestionId ??= `disk:${++this.diskSeq}`;
-      this.showQuestion(t!, t!.diskQuestionId, diskQuestions);
-    };
-    showDisk(); // antes de mudar o status: o balão já é a pergunta, sem o "Precisa de você" genérico no meio
-    if (!t.inOffice) this.enter(t, row, cwd, status, now);
-    else if (status !== t.status) this.setStatus(t, status, status === 'waiting' ? WAIT_QUESTION : undefined);
-    t.status = status;
-    t.title = row.title || undefined;
-    if (!t.inOffice) return true;
-    showDisk();
-
-    if (status === 'working') this.pushActivity(db, t, now);
-    this.applySummary(db, t, row);
-    return true;
+    const at = typeof ev.created === 'number' ? ev.created : this.now();
+    t.lastAt = Math.max(t.lastAt, at);
+    const d = ev.data;
+    switch (ev.type) {
+      case 'session.renamed':
+        t.title = str(d.title) ?? t.title;
+        break;
+      case 'session.execution.started':
+        t.running = true;
+        break;
+      case 'session.step.started':
+        t.model = str(rec(d.model)?.id) ?? t.model;
+        break;
+      case 'session.step.ended': {
+        const tokens = rec(d.tokens);
+        t.stats.tokensIn += num(tokens?.input);
+        t.stats.tokensOut += num(tokens?.output);
+        break;
+      }
+      case 'session.tool.input.started': {
+        const callId = str(d.id);
+        const name = str(d.name);
+        if (callId && name) t.calls.set(callId, name);
+        break;
+      }
+      case 'session.tool.called':
+        this.toolCalled(t, d, at);
+        break;
+      case 'session.tool.success': {
+        const callId = str(d.id);
+        if (callId) t.calls.delete(callId);
+        break;
+      }
+      case 'session.tool.failed':
+        this.toolFailed(t, d, at);
+        break;
+      case 'session.text.ended':
+        this.text(t, d, at, ev.id);
+        break;
+      default:
+        if (ev.type.startsWith('session.execution.')) t.running = false;
+    }
+    this.reconcile(t);
   }
 
-  private enter(t: Tracker, row: OcSession, cwd: string, status: AgentStatus, now: number): void {
+  private onCreated(sid: string, ev: Envelope): void {
+    const d = ev.data;
+    const at = typeof ev.created === 'number' ? ev.created : this.now();
+    const directory = str(ev.location?.directory) ?? str(rec(d.location)?.directory) ?? '';
+    const s: OpenCodeSessionInfo = { id: sid, location: { directory }, time: { created: at, updated: at } };
+    const parentID = str(d.parentID);
+    if (parentID) s.parentID = parentID;
+    const title = str(d.title);
+    if (title) s.title = title;
+    const metadata = rec(d.metadata);
+    if (metadata) s.metadata = metadata;
+    const model = rec(d.model);
+    if (model) s.model = { id: str(model.id) };
+    this.reconcile(this.upsert(s, false, at));
+  }
+
+  /** Sessão que começou a rodar e não estava na lista do boot (uma sessão antiga, acordada): busca os dados dela. */
+  private async fetchUnknown(sid: string): Promise<void> {
+    if (this.pendingFetch.has(sid)) return;
+    this.pendingFetch.add(sid);
+    try {
+      const s = await this.client.session(sid);
+      if (s && !s.time?.archived && this.state === 'online') {
+        const at = s.time?.updated ?? this.now();
+        this.reconcile(this.upsert(s, true, at));
+      }
+    } catch {
+      // Sem a sessão, o próximo evento dela tenta de novo; o aviso de servidor fora do ar já foi dado por quem caiu.
+    } finally {
+      this.pendingFetch.delete(sid);
+    }
+  }
+
+  private toolCalled(t: Track, d: Record<string, unknown>, at: number): void {
+    const callId = str(d.id);
+    const name = (callId && t.calls.get(callId)) || str(d.name) || 'tool';
+    t.stats.toolCalls += 1;
+    if (!this.opts.office.has(t.key)) return;
+    const { desc, tool } = describeOpenCodeTool(name, rec(d.input) ?? {});
+    this.opts.office.addActivity(t.key, { id: `${t.key}#${callId ?? at}`, at, ...desc, tool }, true);
+    this.push(t);
+  }
+
+  private toolFailed(t: Track, d: Record<string, unknown>, at: number): void {
+    const callId = str(d.id);
+    const name = (callId && t.calls.get(callId)) || str(d.name) || 'tool';
+    if (callId) t.calls.delete(callId);
+    const error = rec(d.error);
+    // Interrupção pelo usuário não é erro de ferramenta (o evento de execução já mostra que parou).
+    if (error?.type === 'aborted' || !this.opts.office.has(t.key)) return;
+    const msg = str(error?.message);
+    this.opts.office.addActivity(t.key, { id: `${t.key}#${callId ?? at}:err`, at, ...SPECIAL.error(name, msg), tool: name, error: true }, true);
+  }
+
+  private text(t: Track, d: Record<string, unknown>, at: number, eventId: string | undefined): void {
+    const text = str(d.text);
+    if (!text || !this.opts.office.has(t.key)) return;
+    this.opts.office.addActivity(t.key, { id: `${t.key}#text:${eventId ?? at}`, at, ...SPECIAL.respond(text) }, true);
+  }
+
+  // ---------------------------------------------------------------- sessões e escritório
+
+  /** Cria ou atualiza o registro da sessão (sem mexer no escritório). */
+  private upsert(s: OpenCodeSessionInfo, running: boolean, at: number): Track {
+    let t = this.tracks.get(s.id);
+    if (!t) {
+      t = { id: s.id, key: `${this.accountId}:${s.id}`, directory: '', createdAt: s.time?.created ?? at, lastAt: at, running, inOffice: false, stats: zeroStats(), calls: new Map() };
+      this.tracks.set(s.id, t);
+    }
+    t.directory = s.location?.directory || t.directory;
+    t.parentID = s.parentID || undefined;
+    t.thread = threadOf(s.metadata);
+    t.title = s.title || undefined;
+    t.model = s.model?.id || t.model;
+    t.createdAt = s.time?.created ?? t.createdAt;
+    t.lastAt = Math.max(t.lastAt, at);
+    t.running = running;
+    return t;
+  }
+
+  private reconcileAll(): void {
+    for (const t of [...this.tracks.values()]) this.reconcile(t);
+  }
+
+  private safeSweep(): void {
+    if (this.state !== 'online') return;
+    try {
+      this.reconcileAll();
+      for (const t of this.tracks.values()) if (t.inOffice && t.ownerKey === undefined && t.running) this.opts.office.fillWorkingActivity(t.key);
+    } catch (err) {
+      log.warnOnce(`opencode-sweep:${errMsg(err)}`, tr('OpenCode: falha na varredura: {0}', [errMsg(err)]));
+    }
+  }
+
+  /**
+   * Põe a sessão no escritório, ou tira, conforme a presença: principal enquanto está aberta (rodando ou recente);
+   * subagente enquanto roda, sob o dono. Idempotente.
+   */
+  private reconcile(t: Track, depth = 0): void {
     const office = this.opts.office;
-    if (t.kind === 'main') {
+    if (t.inOffice && !office.has(t.key)) {
+      t.inOffice = false;
+      t.ownerKey = undefined;
+    }
+    const present = t.running || this.now() - t.lastAt < this.timing.recentMs;
+    if (t.inOffice) {
+      const keep = t.ownerKey === undefined ? present : t.running && office.has(t.ownerKey);
+      if (!keep) {
+        this.leave(t);
+        return;
+      }
+    } else {
+      const owner = this.ownerFor(t, depth);
+      // Subagente de pai que não está no escritório espera o pai (o pai entra antes, na varredura ou no próximo evento).
+      if (t.parentID && owner === undefined) return;
+      if (owner !== undefined ? !t.running : !present) return;
+      if (!this.enter(t, owner)) return;
+    }
+    this.sync(t);
+  }
+
+  /** Chave do dono: a sessão mãe (entrando antes, se preciso) ou o agente do Claude Code com o id do metadata. */
+  private ownerFor(t: Track, depth: number): string | undefined {
+    if (t.parentID) {
+      const parent = this.tracks.get(t.parentID);
+      if (!parent || parent === t || depth >= MAX_DEPTH) return undefined;
+      if (!parent.inOffice) this.reconcile(parent, depth + 1);
+      return parent.inOffice ? parent.key : undefined;
+    }
+    return this.claudeKeyOf(t.thread);
+  }
+
+  /** Principal do Claude Code (não é OpenCode nem Codex) com este id de sessão, se estiver no escritório. */
+  private claudeKeyOf(thread: string | undefined): string | undefined {
+    if (!thread) return undefined;
+    return this.opts.office.list().find((a) => a.kind === 'main' && (a.provider ?? 'claude') === 'claude' && a.sessionId === thread && a.status !== 'offline')?.id;
+  }
+
+  private enter(t: Track, owner: string | undefined): boolean {
+    const office = this.opts.office;
+    // Registro de outro tipo com este id (ex.: subagente já entregue, ainda na graça do dono) não vira principal, nem o
+    // contrário: o addMain sobre um registro existente só tira o removeAt e deixa o subagente órfão. A varredura seguinte tenta de novo.
+    const ex = office.get(t.key);
+    if (ex && ex.kind !== (owner === undefined ? 'main' : 'sub')) return false;
+    if (owner === undefined) {
+      if (!t.directory) return false;
       office.addMain({
         id: t.key,
         provider: 'opencode',
         account: this.accountId,
-        sessionId: t.sessionId,
-        cwd,
+        sessionId: t.id,
+        cwd: t.directory,
         role: MAIN_ROLE,
-        startedAt: now,
-        status,
-        ...(status === 'waiting' ? { waitingFor: WAIT_QUESTION } : {}),
+        startedAt: t.createdAt,
+        status: t.running ? 'working' : 'idle',
       });
-      t.inOffice = office.has(t.key);
-      if (t.inOffice) office.setStatus(t.key, status, status === 'waiting' ? WAIT_QUESTION : undefined); // reaberta durante o período de graça
-      return;
+    } else {
+      const added = office.addSub({
+        id: t.key,
+        parentId: owner,
+        sessionId: t.id,
+        role: SUB_ROLE,
+        ...(t.title ? { title: t.title } : {}),
+        background: false,
+        startedAt: t.createdAt,
+        provider: 'opencode',
+        account: this.accountId,
+      });
+      if (!added) return false;
     }
-    const added = office.addSub({
-      id: t.key,
-      parentId: t.parentKey!,
-      sessionId: t.sessionId,
-      role: SUB_ROLE,
-      title: row.title || undefined,
-      background: false,
-      startedAt: now,
-    });
-    if (!added) return;
     t.inOffice = true;
-    t.subDone = false;
-    // addSub começa em 'working': um subagente já ocioso entrega logo.
-    if (status === 'idle') this.setStatus(t, status);
-    else if (status === 'waiting') this.setStatus(t, status, WAIT_QUESTION);
+    t.ownerKey = owner;
+    return true;
   }
 
-  /** Leva o status ao escritório (o subagente entrega ao ficar ocioso e volta ao trabalhar). */
-  private setStatus(t: Tracker, status: AgentStatus, waitingFor?: string): void {
+  /** Estado da sessão no escritório: status, o que faz agora (boleto de ferramenta, pensando) e os números. */
+  private sync(t: Track): void {
     const office = this.opts.office;
-    if (t.kind === 'main') {
-      office.setStatus(t.key, status, waitingFor);
-      return;
-    }
-    if (status === 'idle') {
-      if (!t.subDone) office.completeSub(t.key);
-      t.subDone = true;
-      return;
-    }
-    if (t.subDone) {
-      office.reactivateSub(t.key);
-      t.subDone = office.isSubDone(t.key);
-    }
-    if (!t.subDone) office.setStatus(t.key, status, waitingFor);
+    if (t.ownerKey !== undefined && t.running) office.reactivateSub(t.key);
+    office.setStatus(t.key, t.running ? 'working' : 'idle');
+    if (t.running) office.fillWorkingActivity(t.key);
+    this.push(t);
   }
 
-  /** Atividade da última parte (ferramenta, raciocínio ou resposta), uma vez por parte nova. */
-  private pushActivity(db: OcDb, t: Tracker, now: number): void {
-    const office = this.opts.office;
-    const part = lastPart(db, t.sessionId);
-    if (part && (part.type === 'tool' || part.type === 'reasoning' || part.type === 'text')) {
-      const id = `${t.key}#${part.created}:${part.type}:${part.tool ?? ''}`;
-      if (id !== t.lastActivityId) {
-        t.lastActivityId = id;
-        const { desc, tool } = describeOpencodePart(part);
-        const activity: Activity = { id, at: part.created || now, ...desc, ...(tool ? { tool } : {}) };
-        office.addActivity(t.key, activity, true);
-      }
-    }
-    office.fillWorkingActivity(t.key);
-  }
-
-  /** Título, tarefas e último sinal de vida do agente. */
-  private applySummary(db: OcDb, t: Tracker, row: OcSession): void {
-    const tasks: TaskItem[] = (t.liveTasks && t.tasksUntil !== undefined && this.now() < t.tasksUntil ? t.liveTasks : todos(db, t.sessionId).map((x, i) => ({
-      id: String(i + 1),
-      title: x.content,
-      status: x.status === 'completed' ? 'completed' : x.status === 'in_progress' ? 'in_progress' : 'pending',
-    })));
-    this.opts.office.applyTranscript(t.key, {
-      title: row.title || undefined,
-      tasks,
-      stats: { toolCalls: 0, tokensIn: 0, tokensOut: 0, subagents: 0 },
-      lastAt: row.timeUpdated,
-    });
-  }
-
-  // ---------------------------------------------------------------- eventos do plugin (OpencodeLive)
-
-  applyHookEvent(event: OpencodeEvent): boolean {
-    try {
-      return this.liveEvent(event);
-    } catch (err) {
-      log.warnOnce(`opencode-hook:${errMsg(err)}`, `OpenCode: evento ignorado (${errMsg(err)}).`);
-      return false;
-    }
-  }
-
-  private liveEvent(event: OpencodeEvent): boolean {
-    const props = event?.properties;
-    const sid = props?.sessionID;
-    if (!this.db || typeof sid !== 'string' || !SESSION_ID_RE.test(sid)) return false;
-    const t = this.trackers.get(`opencode:${sid}`);
-    if (!t || !t.inOffice) return false; // sessão que o ciclo de leitura ainda não conhece (ele a traz em até 1 s)
-    switch (event.type) {
-      case 'session.idle':
-        this.clearQuestion(t, 'answered');
-        this.liveStatus(t, 'idle');
-        return true;
-      case 'session.status': {
-        const type = (props.status as { type?: unknown } | undefined)?.type;
-        if (type === 'idle') {
-          this.clearQuestion(t, 'answered');
-          this.liveStatus(t, 'idle');
-        } else if (type === 'busy' || type === 'retry') this.liveStatus(t, 'working');
-        else return false;
-        return true;
-      }
-      case 'tool.execute.before': {
-        const tool = typeof props.tool === 'string' ? props.tool.trim() : '';
-        if (!tool) return false;
-        if (t.pendingQuestion) return true; // esperando uma pergunta: outra ferramenta não troca o cartão
-        this.liveStatus(t, 'working');
-        const title = typeof props.title === 'string' ? props.title.slice(0, TITLE_MAX) : undefined;
-        const callID = typeof props.callID === 'string' ? props.callID.slice(0, 80) : '';
-        const { desc, tool: name } = describeOpencodeTool(tool, title);
-        const id = `${t.key}#live:${callID || tool}`;
-        if (id !== t.lastActivityId) {
-          t.lastActivityId = id;
-          this.opts.office.addActivity(t.key, { id, at: this.now(), ...desc, tool: name }, true);
-        }
-        return true;
-      }
-      case 'tool.execute.after':
-        return true; // a ferramenta acabou; o próximo evento ou o ciclo de leitura diz o que vem depois
-      case 'todo.updated': {
-        if (!Array.isArray(props.todos)) return false;
-        t.liveTasks = props.todos.slice(0, 100).flatMap((x, i): TaskItem[] => {
-          const r = x as { content?: unknown; status?: unknown } | null;
-          if (!r || typeof r.content !== 'string' || !r.content.trim()) return [];
-          const status = r.status === 'completed' ? 'completed' : r.status === 'in_progress' ? 'in_progress' : 'pending';
-          return [{ id: String(i + 1), title: r.content.slice(0, TITLE_MAX), status }];
-        });
-        t.tasksUntil = this.now() + LIVE_HOLD_MS;
-        this.opts.office.applyTranscript(t.key, {
-          title: t.title,
-          tasks: t.liveTasks,
-          stats: { toolCalls: 0, tokensIn: 0, tokensOut: 0, subagents: 0 },
-          lastAt: this.now(),
-        });
-        return true;
-      }
-      case 'question.asked': {
-        const qid = typeof props.id === 'string' ? props.id.slice(0, 100) : '';
-        const prev = t.pendingQuestion;
-        t.pendingQuestion = prev && prev.id === qid ? prev : { id: qid, since: this.now() };
-        this.showQuestion(t, qid || String(this.now()), props.questions);
-        this.liveStatus(t, 'waiting', WAIT_QUESTION);
-        return true;
-      }
-      case 'question.replied':
-      case 'question.rejected': {
-        const rid = typeof props.requestID === 'string' ? props.requestID : '';
-        const pending = t.pendingQuestion;
-        if (pending && pending.id && rid && pending.id !== rid) return true; // resposta de outro pedido
-        this.clearQuestion(t, event.type === 'question.rejected' ? 'rejected' : 'answered');
-        if (pending) this.liveStatus(t, 'working');
-        return true;
-      }
-      case 'permission.asked':
-      case 'permission.updated':
-        return true; // o cartão vem de POST /api/permissions (registro de permissões); aqui só confirma a sessão
-      default:
-        return false;
-    }
-  }
-
-  /** Status de um evento: vale sobre o banco por LIVE_HOLD_MS e mantém o rastreador coerente (o ciclo não o desfaz na hora). */
-  private liveStatus(t: Tracker, status: AgentStatus, waitingFor?: string): void {
-    if (status === 'working' && t.pendingQuestion) return; // o OpenCode segue "busy" enquanto a pergunta espera
-    t.liveUntil = this.now() + LIVE_HOLD_MS;
-    if (t.status !== status || status === 'waiting') this.setStatus(t, status, waitingFor);
-    t.status = status;
-  }
-
-  /** O balão com a pergunta e as opções (mesmo formato do AskUserQuestion do Claude), uma vez por id de pergunta. */
-  private showQuestion(t: Tracker, qid: string, rawQuestions: unknown): void {
-    const desc = describeTool('AskUserQuestion', askInput(rawQuestions));
-    this.opts.office.addActivity(t.key, { id: `${t.key}#ask:${qid}`, at: this.now(), ...desc, tool: 'AskUserQuestion' }, true);
-  }
-
-  /**
-   * Encerra a pergunta pendente (respondida, recusada, idle ou expirada) e, se o balão ainda mostra a pergunta aberta,
-   * troca por "recebeu a sua resposta" / "você recusou", para o cartão e as opções não ficarem velhos.
-   */
-  private clearQuestion(t: Tracker, how: 'answered' | 'rejected'): void {
-    if (!t.pendingQuestion) return;
-    t.pendingQuestion = undefined;
-    const office = this.opts.office;
-    const cur = office.get(t.key)?.activity;
-    if (cur?.kind !== 'ask' || cur.text === SPECIAL.answered().text) return;
-    const desc = how === 'rejected' ? SPECIAL.rejected() : SPECIAL.answered();
-    office.addActivity(t.key, { id: `${t.key}#askend:${this.now()}:${how}`, at: this.now(), ...desc }, true);
-  }
-
-  /** Sai do escritório: principal encerra; subagente entrega (se ainda não tinha entregado). */
-  private leave(t: Tracker): void {
+  private leave(t: Track): void {
     if (!t.inOffice) return;
-    const office = this.opts.office;
-    if (t.kind === 'sub') {
-      if (!t.subDone) office.completeSub(t.key);
-      t.subDone = true;
-    } else office.closeMain(t.key);
+    if (t.ownerKey !== undefined) this.opts.office.completeSub(t.key);
+    else this.opts.office.closeMain(t.key);
     t.inOffice = false;
+    t.ownerKey = undefined;
   }
+
+  private forget(sid: string): void {
+    const t = this.tracks.get(sid);
+    if (!t) return;
+    this.leave(t);
+    this.tracks.delete(sid);
+  }
+
+  /** Título, modelo e números da sessão (o mesmo canal que o transcript usa no Claude Code e no Codex). */
+  private push(t: Track): void {
+    this.opts.office.applyTranscript(t.key, { title: t.title, tasks: [], stats: { ...t.stats }, model: t.model });
+  }
+}
+
+interface Envelope {
+  id?: string;
+  type: string;
+  created?: number;
+  location?: { directory?: string };
+  data: Record<string, unknown>;
+}
+
+function asEnvelope(raw: unknown): Envelope | undefined {
+  const o = rec(raw);
+  if (!o || typeof o.type !== 'string') return undefined;
+  return { id: str(o.id), type: o.type, created: typeof o.created === 'number' ? o.created : undefined, location: rec(o.location) as Envelope['location'], data: rec(o.data) ?? {} };
+}
+
+function zeroStats(): AgentStats {
+  return { toolCalls: 0, tokensIn: 0, tokensOut: 0, subagents: 0 };
+}
+
+function rec(v: unknown): Record<string, unknown> | undefined {
+  return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined;
+}
+
+function str(v: unknown): string | undefined {
+  return typeof v === 'string' && v.trim() ? v.trim() : undefined;
+}
+
+function num(v: unknown): number {
+  return typeof v === 'number' && Number.isFinite(v) ? v : 0;
+}
+
+/** metadata.ocgo.thread (id de uma sessão do Claude Code), se houver. */
+export function threadOf(metadata: Record<string, unknown> | undefined): string | undefined {
+  return str(rec(metadata?.ocgo)?.thread);
+}
+
+function describeError(err: unknown): string {
+  if (err instanceof OpenCodeHttpError) return err.status === 401 || err.status === 403 ? tr('senha recusada ({0})', [err.status]) : `HTTP ${err.status}`;
+  if (err instanceof OpenCodeStallError) return tr('sem dados por muito tempo');
+  const cause = (err as { cause?: { code?: unknown } } | null)?.cause?.code;
+  return typeof cause === 'string' ? cause : errMsg(err);
 }
