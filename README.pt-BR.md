@@ -242,7 +242,20 @@ editor, a CLI antiga `cursor-agent` e os cloud agents não são lidos (veja [Gro
 
 ### 6. OpenCode no escritório (opcional)
 
-Se você usa o [OpenCode](https://opencode.ai) como servidor (`opencode serve`), as sessões dele entram no escritório como agentes principais (na sala da pasta do projeto), e os subagentes, como subagentes do principal. Para ligar, defina `HABBLAUD_OPENCODE_URL` (por exemplo `http://127.0.0.1:4096`) e, se o servidor tiver senha, `HABBLAUD_OPENCODE_PASSWORD_FILE` (ou `HABBLAUD_OPENCODE_PASSWORD`); veja [Configuração](#configuração). Por enquanto o Habblaud só lê do servidor. Quando ele some, os agentes saem do escritório e voltam quando ele volta. Ainda não está no Docker: use o modo Node.
+Se você usa o [OpenCode](https://opencode.ai), as sessões do servidor `opencode serve` entram no escritório como agentes
+principais (na sala da pasta do projeto), e os subagentes, como subagentes do principal.
+
+O caminho curto é `npm run opencode:install`: ele gera a senha local (`~/.habblaud/opencode-password`), grava a unit
+`~/.config/systemd/user/opencode-serve.service` e liga o `opencode serve` escutando no IP do docker0 (`172.17.0.1`),
+que o container alcança como `host.docker.internal` — a porta não fica na rede local nem na VPN. Depois, `npm run
+docker:up` detecta a senha, monta **só esse arquivo** (somente leitura) e passa `HABBLAUD_OPENCODE_URL` e
+`HABBLAUD_OPENCODE_PASSWORD_FILE` ao container. `npm run opencode:status` mostra o serviço e se o servidor responde;
+`npm run opencode:uninstall` desliga o serviço (a senha e as conversas ficam).
+
+No modo Node, ou com um servidor já rodando em outro endereço, defina `HABBLAUD_OPENCODE_URL` (por exemplo
+`http://127.0.0.1:4096`) e `HABBLAUD_OPENCODE_PASSWORD_FILE` (ou `HABBLAUD_OPENCODE_PASSWORD`); veja
+[Configuração](#configuração). O Habblaud só lê do servidor (nunca manda prompt, comando ou permissão). Quando ele
+some, os agentes saem do escritório e voltam quando ele volta.
 
 O `codex` no terminal, que roda as sessões num servidor em segundo plano (o daemon do app-server), também pode ser
 aprovado pelo escritório **sem os hooks**, pelo canal paralelo, com o Habblaud no modo Node (veja [Codex](#codex)).
@@ -422,7 +435,7 @@ npm run docker:up        # tira o container codetown e copia os dados do volume 
 ```bash
 npm run mod:uninstall                       # tira o mod, os plugins de permissões e de mensagens e o marketplace
 npm run codex:uninstall                     # tira os hooks do Habblaud do Codex (os outros ficam)
-npm run opencode:uninstall                  # tira o plugin do OpenCode (só os dois arquivos que o instalador gravou)
+npm run opencode:uninstall                  # desliga o servidor do OpenCode no systemd (a senha e as conversas ficam)
 npm run antigravity:uninstall               # tira o hook do Antigravity (só o hook "habblaud" e os dois arquivos que o instalador gravou)
 npm run docker:down                         # para o container
 docker volume rm habblaud_habblaud-data     # apaga os dados do container (nomes, salas, linha do tempo e estatísticas)
@@ -1007,7 +1020,7 @@ Tudo funciona sem configurar nada. Se precisar ajustar, use variáveis de ambien
 | `HABBLAUD_GROK` | ligado | `0` desliga o Grok Build no escritório. |
 | `HABBLAUD_GROK_DIRS` | detecção automática | Pastas do Grok Build, separadas por vírgula (no lugar de `~/.grok*` e `GROK_HOME`). |
 | `HABBLAUD_CODEX_BIN` | `codex` do PATH (no Windows, `codex.exe`) | O binário do Codex que entrega as mensagens (`codex queue`), no modo Node ou no `npm run codex:bridge`, e que o canal paralelo usa para se juntar ao daemon. |
-| `HABBLAUD_OPENCODE_URL` | desligado | Endereço do servidor `opencode serve` (por exemplo `http://127.0.0.1:4096`), no modo Node. Só a origem: sem usuário, caminho nem parâmetros. Sem ela, o OpenCode fica desligado. |
+| `HABBLAUD_OPENCODE_URL` | desligado | Endereço do servidor `opencode serve` (por exemplo `http://127.0.0.1:4096`). No Docker, o `docker:up` grava `http://host.docker.internal:<porta>` sozinho. Só a origem: sem usuário, caminho nem parâmetros. Sem ela, o OpenCode fica desligado. |
 | `HABBLAUD_OPENCODE_PASSWORD_FILE` | — | Arquivo com a senha do servidor (basic auth, usuário `opencode`). Lido ao iniciar o Habblaud; vence `HABBLAUD_OPENCODE_PASSWORD`. |
 | `HABBLAUD_OPENCODE_PASSWORD` | — | A senha do servidor, quando não há arquivo.|
 | `HABBLAUD_EXTERNAL` | ligado | `0` desliga os agentes externos (`POST /api/external/events`, ver [Outras ferramentas](#outras-ferramentas-agentes-externos)). |
@@ -1209,8 +1222,6 @@ mod/      o mod do Habblaud e os plugins de permissões e de mensagens (plugins 
 | `/api/messages…` e `/api/mod/inbox…` | Mandar mensagens: a página deixa a mensagem na fila e acompanha a entrega; o plugin `habblaud-mensagens` a busca, entrega à sessão e confirma. Só com acesso local. |
 | `POST /api/codex/events` | Eventos dos hooks do Codex (sessão aberta, ferramenta, aprovação, fim do turno). Só com acesso local: pelo loopback ou, no Docker, com a prova da chave do hook (`~/.habblaud/codex-hook.key`). |
 | `/api/codex/bridge/poll` e `/ack` | O `npm run codex:bridge` busca as mensagens para o Codex e confirma a entrega. Só com acesso local. |
-| `POST /api/opencode/events` | Eventos do plugin do OpenCode (status, tarefas, ferramentas, pedidos de permissão). Só com acesso local. |
-| `/api/opencode/bridge/poll` e `/ack` | O plugin do OpenCode busca as mensagens da própria sessão, entrega e confirma. Só com acesso local. |
 | `POST /api/antigravity/events` | Eventos do hook do Antigravity (os cinco eventos do `agy`). Só com acesso local. |
 
 Mais detalhes do servidor em [`server/README.md`](server/README.md).
@@ -1511,26 +1522,22 @@ cria a chave e a monta no container); com `HABBLAUD_HOOK_DEBUG=1`, o hook conta 
 </details>
 
 <details>
-<summary><b>O OpenCode não aparece no escritório (ou aparece sem botões)</b></summary>
+<summary><b>O OpenCode não aparece no escritório</b></summary>
 
 Confira, nesta ordem:
 
-- **Node:** a leitura do banco do OpenCode pede o Node **22.13 ou mais novo**. No 22.12 o log de inicialização diz isso
-  e só o plugin funciona.
-- **Pasta de dados:** o Habblaud procura o OpenCode em `~/.local/share/opencode`. Se a sua fica em outro lugar, aponte
-  com `HABBLAUD_OPENCODE_DIR`. `HABBLAUD_OPENCODE=0` desliga o OpenCode no escritório; veja se não ficou ligado por
-  engano.
-- **Plugin antigo:** o plugin é uma **cópia** feita na hora da instalação. Depois de atualizar o Habblaud, rode
-  `npm run opencode:install` de novo e **reinicie o OpenCode**. Uma cópia antiga mostra as perguntas só pela leitura do
-  banco, sem os botões de responder.
-- **Porta:** `npm run opencode:status` mostra a porta gravada em `~/.habblaud/opencode-hook.json`. Ela precisa ser a
-  porta do Habblaud que você está usando; com outra porta, o plugin fala com ninguém. Reinstale com
-  `npm run opencode:install -- --port <porta>`.
-- **Página aberta:** o cartão de aprovação ou de pergunta só aparece com a página do escritório aberta no navegador.
-  Sem ela, o OpenCode segue com o prompt dele.
-- **Para investigar:** abra o OpenCode com `HABBLAUD_HOOK_DEBUG=1 opencode 2>~/oc-habblaud.log` e procure as linhas que
-  começam com `[habblaud-opencode]`. Quando um cartão não aparece, o motivo está lá: `no-viewers` (nenhuma página
-  aberta), `unknown-session`, `unsupported-tool` ou `too-many`.
+- **Servidor:** a fonte lê o `opencode serve`, não a pasta do OpenCode. Rode `npm run opencode:status`: ele mostra a
+  unit, se o serviço está ligado e se o servidor responde. Para ligar do zero: `npm run opencode:install` e, no
+  Docker, `npm run docker:up` (o override passa a montar a senha e a apontar `HABBLAUD_OPENCODE_URL`).
+- **Senha:** o servidor precisa da mesma senha em `~/.habblaud/opencode-password` (o `opencode:install` gera). No
+  Docker, o container lê uma cópia somente leitura em `/opencode/opencode-password`; se o arquivo do host for de outro
+  usuário que não o do container (uid 1000), ele não é lido e a fonte fica desligada — o log de inicialização avisa.
+- **Endereço:** `HABBLAUD_OPENCODE_URL` tem de ser só a origem, com a porta do `opencode serve`. No container, o
+  localhost do host é `host.docker.internal` (o `docker:up` já faz essa troca).
+- **Docker:** o `opencode serve` roda no host, fora do container. Se o Docker for reiniciado e o docker0 demorar a
+  existir, a unit tenta de novo a cada 5 s (`systemctl --user status opencode-serve`).
+- **Sessões:** uma sessão sem atividade há 30 min sai do escritório; ela volta quando o OpenCode volta a trabalhar nela.
+  Sessão de outro servidor (outra porta) não aparece se o Habblaud aponta para um servidor só.
 
 </details>
 

@@ -21,6 +21,15 @@ do meio (0.**3**.0).
 
 ### Adicionado
 
+- **OpenCode no escritório, com o Habblaud no Docker.** O servidor do OpenCode (`opencode serve`) passa a ser ligado
+  pelo `npm run opencode:install`, que gera a senha local em `~/.habblaud/opencode-password`, grava a unit
+  `opencode-serve.service` do systemd de usuário e escuta no IP do docker0 (o container alcança como
+  `host.docker.internal`; a porta não fica na rede local). O `npm run docker:up` detecta a senha, monta **só** esse
+  arquivo (somente leitura) em `/opencode/opencode-password` e passa `HABBLAUD_OPENCODE_URL` e
+  `HABBLAUD_OPENCODE_PASSWORD_FILE`, então as sessões e os subagentes do OpenCode aparecem no escritório.
+  `npm run opencode:status` mostra a unit, o serviço e se o servidor responde; `npm run opencode:uninstall` desliga
+  (a senha e as conversas ficam). A documentação do OpenCode deixou de falar do plugin antigo (instalar, responder e
+  mensagens pelo escritório), que saiu com a fonte do upstream.
 - **Cartão da revisão de colega com o roteiro.** Revisão de MR (`.local/ambientes/mr-*.json`) com o ambiente no ar aparece na sala dela com os botões **Roteiro** e **Revisão** e os links dos servidores e dos MRs. Não tem Concluir nem Pedir correção: quem aprova é o merge no GitLab, e o cartão some quando o ambiente cai.
 - **Salas por funcionalidade do pipeline do Orca (`HABBLAUD_PIPELINE_DIR`).** Com a pasta `_pipeline` configurada, as
   sessões nos worktrees e nas pastas das tarefas da mesma entrega (o `entrega` do `task.json`, a unidade que o CP1

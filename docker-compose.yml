@@ -10,7 +10,10 @@
 #     history.jsonl, logs e os bancos SQLite ficam no host); a pasta sem sessions/ fica de fora;
 #   - com alguma conta do Codex, SÓ o arquivo ~/.habblaud/codex-hook.key (a chave local do hook do Codex, criada se
 #     faltar) em /keys/codex-hook.key, somente leitura;
-#   - HABBLAUD_CLAUDE_DIRS, HABBLAUD_CODEX_DIRS, HABBLAUD_CODEX_HOOK_KEY, HABBLAUD_ACCOUNTS e HABBLAUD_USAGE_DIR.
+#   - HABBLAUD_CLAUDE_DIRS, HABBLAUD_CODEX_DIRS, HABBLAUD_CODEX_HOOK_KEY, HABBLAUD_ACCOUNTS e HABBLAUD_USAGE_DIR;
+#   - com o servidor do OpenCode instalado no host (npm run opencode:install), SÓ a senha dele
+#     (~/.habblaud/opencode-password) em /opencode/opencode-password, somente leitura, mais HABBLAUD_OPENCODE_URL e
+#     HABBLAUD_OPENCODE_PASSWORD_FILE.
 # O Compose mescla o override automaticamente em qualquer `docker compose ...` rodado nesta pasta.
 name: habblaud
 

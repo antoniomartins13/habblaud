@@ -21,6 +21,9 @@
 //    do Codex montada, também a chave local do hook do Codex (~/.habblaud/codex-hook.key, criada se faltar; só o
 //    arquivo, somente leitura) em /keys/codex-hook.key, com o caminho em HABBLAUD_CODEX_HOOK_KEY: no container, os
 //    eventos do hook chegam pelo gateway e só valem com a prova dessa chave.
+//    Com a senha do servidor do OpenCode (~/.habblaud/opencode-password, criada por `npm run opencode:install`), monta
+//    SÓ esse arquivo, somente leitura, em /opencode/opencode-password e passa HABBLAUD_OPENCODE_URL (o endereço da
+//    unit, trocando o localhost do host por host.docker.internal) e HABBLAUD_OPENCODE_PASSWORD_FILE.
 // 3. Migra o que sobrou do nome antigo (CodeTown, até a 0.3.2): ~/.codetown vira ~/.habblaud, o container
 //    `codetown` e a rede codetown_default saem e, se o volume novo ainda não existe, os dados de
 //    codetown_codetown-data são copiados para ele (o antigo fica, para apagar à mão). Avisa de CODETOWN_*
@@ -47,7 +50,8 @@ import { codexDirsRefused, detectAccounts, discoverClaudeDirs, discoverObservedC
 import { HOOK_KEY_FILE, loadHookKey } from '../server/codex/key';
 import { detectCodexAccounts, discoverCodexDirs } from '../server/sources/codex/accounts';
 import { describeStateMigration, LEGACY_NAME, legacyEnvWarning, migrateLegacyStateDir } from '../server/legacy';
-import { CONTAINER_HOOK_KEY, CONTAINER_REMOTE_TLS_DIR, CONTAINER_UID, CONTAINER_USAGE_DIR, hostTimeZone, isPrivateGroup, keyNeedsGroup, planCodexMounts, planMounts, realDir, realFile, renderOverride, type PipelineMount } from './docker-up-mounts';
+import { CONTAINER_HOOK_KEY, CONTAINER_OPENCODE_PASSWORD, CONTAINER_REMOTE_TLS_DIR, CONTAINER_UID, CONTAINER_USAGE_DIR, containerOpenCodeUrl, hostTimeZone, isPrivateGroup, keyNeedsGroup, planCodexMounts, planMounts, realDir, realFile, renderOverride, type OpenCodeMount, type PipelineMount } from './docker-up-mounts';
+import { installedEndpoint, PASSWORD_FILE as OPENCODE_PASSWORD_FILE, SERVICE_NAME as OPENCODE_SERVICE, userUnitDir } from './opencode-install';
 import { makeClaudeRunner, MIN_CLAUDE_VERSION, readPackageVersion, run as runModInstall, updateInstalledMods, type ModUpdateResult } from './mod-install';
 import { tr } from '../shared/i18n';
 import { readEnvValue } from '../server/remote/envfile';
@@ -596,9 +600,13 @@ async function up(opts: Options, port: number): Promise<void> {
   const agyBrainDir = join(HOME, '.gemini', 'antigravity-cli', 'brain');
   const agyBrain = process.env.HABBLAUD_ANTIGRAVITY?.trim() === '0' || !statOk(agyBrainDir) ? undefined : agyBrainDir;
   if (agyBrain) say(tr('Antigravity: monta {0} (as conversas, para o terminal), somente leitura.', [tildify(agyBrain)]));
+  const opencode = prepareOpenCode();
+  if (opencode) {
+    say(tr('OpenCode: monta só a senha do servidor ({0}) em {1}, somente leitura; o servidor fica em {2}.', [tildify(opencode.passwordFile), CONTAINER_OPENCODE_PASSWORD, containerOpenCodeUrl(opencode.host, opencode.port)]));
+  }
   if (pipeline) say(tr('Salas por funcionalidade: monta tarefas/ e config/local.json de {0}, somente leitura.', [tildify(pipeline.dir)]));
   const tmp = `${OVERRIDE_FILE}.tmp`;
-  writeFileSync(tmp, renderOverride(mounts, new Date(), usageDir, hostTimeZone(), codexMounts, remoteTlsDir, remotePorts, hookKey, hookKeyGid, pipeline, agyBrain), { mode: 0o600 });
+  writeFileSync(tmp, renderOverride(mounts, new Date(), usageDir, hostTimeZone(), codexMounts, remoteTlsDir, remotePorts, hookKey, hookKeyGid, pipeline, agyBrain, opencode), { mode: 0o600 });
   chmodSync(tmp, 0o600);
   renameSync(tmp, OVERRIDE_FILE);
   say(tr('docker-compose.override.yml gerado.'));
@@ -699,6 +707,50 @@ function remotePortsToPublish(): string[] {
     return ports;
   } catch {
     return [];
+  }
+}
+
+/**
+ * OpenCode no container (opcional): só com a senha criada por `npm run opencode:install` (~/.habblaud/opencode-password,
+ * ou HABBLAUD_OPENCODE_PASSWORD_FILE). O endereço do `opencode serve` vem da unit do instalador; sem ela, vale
+ * HABBLAUD_OPENCODE_URL ou o padrão (127.0.0.1:4096). No container, o localhost do host é host.docker.internal.
+ */
+function prepareOpenCode(): OpenCodeMount | undefined {
+  const file = process.env.HABBLAUD_OPENCODE_PASSWORD_FILE?.trim() || OPENCODE_PASSWORD_FILE;
+  let mode: number | undefined;
+  try {
+    const st = statSync(file);
+    if (!st.isFile()) return undefined;
+    mode = st.mode & 0o777;
+  } catch {
+    return undefined;
+  }
+  if (mode !== undefined && mode & 0o077) {
+    warn(tr('{0} está com modo {1}: a senha do OpenCode fica legível por outros usuários (chmod 600).', [tildify(file), mode.toString(8)]));
+  }
+  const unitFile = join(userUnitDir(process.env, HOME), OPENCODE_SERVICE);
+  const endpoint = (statOk(unitFile) ? installedEndpoint(readFileSync(unitFile, 'utf8')) : undefined) ?? endpointFromEnv() ?? { host: '127.0.0.1', port: 4096 };
+  return { passwordFile: file, host: endpoint.host, port: endpoint.port };
+}
+
+/** HABBLAUD_OPENCODE_URL do ambiente ou do .env, só para o install ter rodado em outro endereço. */
+function endpointFromEnv(): { host: string; port: number } | undefined {
+  const raw = (process.env.HABBLAUD_OPENCODE_URL ?? readEnvFileValue('HABBLAUD_OPENCODE_URL'))?.trim();
+  if (!raw) return undefined;
+  try {
+    const url = new URL(raw);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return undefined;
+    return { host: url.hostname, port: Number(url.port || (url.protocol === 'https:' ? 443 : 80)) };
+  } catch {
+    return undefined;
+  }
+}
+
+function readEnvFileValue(key: string): string | undefined {
+  try {
+    return readEnvValue(readFileSync(ENV_FILE, 'utf8'), key);
+  } catch {
+    return undefined;
   }
 }
 

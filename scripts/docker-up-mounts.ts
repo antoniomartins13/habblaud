@@ -15,6 +15,25 @@ export const CONTAINER_REMOTE_TLS_DIR = '/remote-tls';
 export const CONTAINER_PIPELINE_DIR = '/pipeline';
 /** Onde o container lê os transcripts do agy (a pasta brain/; o token de login fica fora dela). */
 export const CONTAINER_AGY_BRAIN = '/antigravity/brain';
+/** Onde o container lê a senha do servidor do OpenCode (só esse arquivo, 0600, somente leitura). */
+export const CONTAINER_OPENCODE_PASSWORD = '/opencode/opencode-password';
+
+/**
+ * OpenCode no container: o servidor `opencode serve` roda no HOST (fora do Docker) e o Habblaud o observa pela API v2.
+ * `passwordFile` é o arquivo local com a senha (`~/.habblaud/opencode-password`, ver scripts/opencode-install.ts) e
+ * `host` é o endereço em que ele escuta; no container o endereço vira `host.docker.internal` quando for o localhost.
+ */
+export interface OpenCodeMount {
+  passwordFile: string;
+  host: string;
+  port: number;
+}
+
+/** O endereço do servidor do OpenCode como o container o alcança: o localhost do host é `host.docker.internal`. */
+export function containerOpenCodeUrl(host: string, port: number): string {
+  const h = host === '127.0.0.1' || host === '::1' || host === 'localhost' ? 'host.docker.internal' : host;
+  return `http://${h.includes(':') ? `[${h}]` : h}:${port}`;
+}
 
 /** Pipeline do Orca para as salas por funcionalidade: a pasta _pipeline (host) e se config/local.json existe. */
 export interface PipelineMount {
@@ -271,6 +290,7 @@ export function renderOverride(
   hookKeyGid?: number,
   pipeline?: PipelineMount,
   agyBrain?: string,
+  opencode?: OpenCodeMount,
 ): string {
   const env: Array<[string, string]> = [
     ['HABBLAUD_CLAUDE_DIRS', mounts.map((m) => m.mountDir).join(',')],
@@ -282,6 +302,9 @@ export function renderOverride(
   if (timeZone) env.push(['TZ', timeZone]);
   if (pipeline) env.push(['HABBLAUD_PIPELINE_DIR', pipeline.dir], ['HABBLAUD_PIPELINE_READ_DIR', CONTAINER_PIPELINE_DIR]);
   if (agyBrain) env.push(['HABBLAUD_ANTIGRAVITY_BRAIN', CONTAINER_AGY_BRAIN]);
+  if (opencode) {
+    env.push(['HABBLAUD_OPENCODE_URL', containerOpenCodeUrl(opencode.host, opencode.port)], ['HABBLAUD_OPENCODE_PASSWORD_FILE', CONTAINER_OPENCODE_PASSWORD]);
+  }
   const lines = [
     `# Gerado por scripts/docker-up.ts em ${generatedAt.toISOString()} — não edite: é recriado a cada \`npm run docker:up\`.`,
     '# Contém caminhos do host e e-mails das contas: fica fora do git e com permissão 600.',
@@ -290,6 +313,7 @@ export function renderOverride(
       ? ['# Codex: SOMENTE <pasta>/sessions, <pasta>/archived_sessions, <pasta>/thread-writer-locks e <pasta>/session_index.jsonl, somente leitura.']
       : []),
     ...(hookKey ? ['# Chave do hook do Codex: SOMENTE o arquivo ~/.habblaud/codex-hook.key, somente leitura.'] : []),
+    ...(opencode ? ['# OpenCode: SOMENTE o arquivo da senha do servidor (~/.habblaud/opencode-password), somente leitura.'] : []),
     ...(hookKey && hookKeyGid !== undefined ? ['# group_add: o grupo da chave (modo 0640), para o usuário do container ler a chave do host.'] : []),
     'services:',
     `  ${SERVICE}:`,
@@ -311,6 +335,8 @@ export function renderOverride(
   }
   // agy: SÓ a pasta brain/ (as conversas), nunca antigravity-cli/ inteira (lá fica o token de login).
   if (agyBrain) binds.push({ source: agyBrain, target: CONTAINER_AGY_BRAIN });
+  // OpenCode: SÓ o arquivo da senha do servidor (montado 0600 e somente leitura).
+  if (opencode) binds.push({ source: opencode.passwordFile, target: CONTAINER_OPENCODE_PASSWORD });
   if (binds.length) {
     lines.push('    volumes:');
     for (const b of binds) {
