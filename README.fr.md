@@ -249,7 +249,11 @@ La fenêtre d'agents de l'éditeur, l'ancienne CLI `cursor-agent` et les cloud a
 
 ### 6. OpenCode dans le bureau (facultatif)
 
-Si vous utilisez [OpenCode](https://opencode.ai) comme serveur (`opencode serve`), ses sessions rejoignent le bureau comme agents principaux (dans la salle du dossier du projet), et leurs sous-agents comme sous-agents du principal. Pour l'activer, définissez `HABBLAUD_OPENCODE_URL` (par exemple `http://127.0.0.1:4096`) et, si le serveur a un mot de passe, `HABBLAUD_OPENCODE_PASSWORD_FILE` (ou `HABBLAUD_OPENCODE_PASSWORD`) ; voir [Configuration](#configuration). Pour l'instant, Habblaud ne fait que lire le serveur. Quand il disparaît, les agents quittent le bureau et reviennent quand il revient. Pas encore branché sur Docker : utilisez le mode Node.
+Si vous utilisez [OpenCode](https://opencode.ai), les sessions du serveur `opencode serve` rejoignent le bureau comme agents principaux (dans la salle du dossier du projet), et leurs sous-agents comme sous-agents du principal.
+
+Le chemin court est `npm run opencode:install` : il génère le mot de passe local (`~/.habblaud/opencode-password`), écrit l'unit `~/.config/systemd/user/opencode-serve.service` et démarre `opencode serve` à l'écoute sur l'IP du docker0 (`172.17.0.1`), que le conteneur atteint comme `host.docker.internal` — le port n'apparaît ni sur le réseau local ni sur le VPN. Ensuite, `npm run docker:up` détecte le mot de passe, monte **ce fichier seulement** (en lecture seule) et passe `HABBLAUD_OPENCODE_URL` et `HABBLAUD_OPENCODE_PASSWORD_FILE` au conteneur. `npm run opencode:status` montre le service et si le serveur répond ; `npm run opencode:uninstall` l'arrête (le mot de passe et les conversations restent).
+
+En mode Node, ou avec un serveur déjà lancé ailleurs, définissez `HABBLAUD_OPENCODE_URL` (par exemple `http://127.0.0.1:4096`) et `HABBLAUD_OPENCODE_PASSWORD_FILE` (ou `HABBLAUD_OPENCODE_PASSWORD`) ; voir [Configuration](#configuration). Habblaud ne fait que lire le serveur (il n'envoie jamais de prompt, de commande ni de permission). Quand il disparaît, les agents quittent le bureau et reviennent quand il revient.
 
 Les demandes du `codex` du terminal, qui fait tourner les sessions sur un serveur en arrière-plan (le daemon de
 l'app-server), peuvent aussi être validées depuis le bureau **sans les hooks**, par le canal parallèle, avec Habblaud en
@@ -960,7 +964,7 @@ Tout fonctionne sans rien configurer. Si vous avez besoin d'ajuster quelque chos
 | `HABBLAUD_GROK` | activé | `0` désactive Grok Build dans le bureau. |
 | `HABBLAUD_GROK_DIRS` | détection automatique | Dossiers de Grok Build, séparés par des virgules (à la place de `~/.grok*` et `GROK_HOME`). |
 | `HABBLAUD_CODEX_BIN` | `codex` du PATH (sous Windows, `codex.exe`) | Le binaire de Codex qui remet les messages (`codex queue`), en mode Node ou dans `npm run codex:bridge`, et que le canal parallèle utilise pour se joindre au daemon. |
-| `HABBLAUD_OPENCODE_URL` | désactivé | Adresse du serveur `opencode serve` (par exemple `http://127.0.0.1:4096`), en mode Node. Origine seule : sans utilisateur, chemin ni paramètres. Sans elle, OpenCode reste désactivé. |
+| `HABBLAUD_OPENCODE_URL` | désactivé | Adresse du serveur `opencode serve` (par exemple `http://127.0.0.1:4096`). Avec Docker, le `docker:up` écrit `http://host.docker.internal:<port>` lui-même. Origine seule : sans utilisateur, chemin ni paramètres. Sans elle, OpenCode reste désactivé. |
 | `HABBLAUD_OPENCODE_PASSWORD_FILE` | — | Fichier contenant le mot de passe du serveur (basic auth, utilisateur `opencode`). Lu au démarrage de Habblaud ; il l'emporte sur `HABBLAUD_OPENCODE_PASSWORD`. |
 | `HABBLAUD_OPENCODE_PASSWORD` | — | Le mot de passe du serveur, quand il n'y a pas de fichier.|
 | `HABBLAUD_EXTERNAL` | activé | `0` désactive les agents externes (`POST /api/external/events`, voir [Autres outils](#autres-outils-agents-externes)). |
