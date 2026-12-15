@@ -1,6 +1,8 @@
 // Servidor do OpenCode simulado para os testes da fonte: a API v2 que a fonte usa (GET /api/info, /api/session,
-// /api/session/active, /api/session/:id e o stream SSE /api/event). Os eventos são empurrados pelo teste; cada pedido
-// fica em `requests` (a fonte só pode fazer GET). Dados sintéticos: pastas e ids inventados.
+// /api/session/active, /api/session/:id, GET /api/session/:id/message e o stream SSE /api/event) e as ações do usuário
+// (POST /api/session, POST /api/session/:id/prompt, interrupt, PATCH de arquivar). Os eventos são empurrados pelo teste;
+// cada pedido fica em `requests` (a observação da fonte só faz GET; as ações chegam como POST/PATCH). Dados sintéticos:
+// pastas e ids inventados.
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 
@@ -19,16 +21,23 @@ export interface FakeRequest {
   method: string;
   path: string;
   auth?: string;
+  /** Corpo JSON da ação (POST/PATCH), quando houver. */
+  body?: unknown;
 }
 
 export class FakeOpenCode {
   readonly requests: FakeRequest[] = [];
   readonly sessions = new Map<string, FakeSession>();
+  /** Mensagens por sessão, da mais nova para a mais antiga (como o servidor devolve). */
+  readonly messages = new Map<string, Array<Record<string, unknown>>>();
   /** Sessões com um turno rodando (GET /api/session/active). */
   readonly active = new Set<string>();
+  /** Sessões cujo turno foi interrompido por POST /interrupt. */
+  readonly interrupted = new Set<string>();
   private readonly streams = new Set<ServerResponse>();
   private server: Server | null = null;
   private eventSeq = 0;
+  private sessionSeq = 0;
   port = 0;
 
   constructor(private readonly opts: { password?: string; version?: string } = {}) {}
@@ -87,7 +96,14 @@ export class FakeOpenCode {
     for (const res of this.streams) res.write(': heartbeat\n\n');
   }
 
-  /** Pedidos que não são GET (a fonte nunca deve fazer nenhum). */
+  /** Acrescenta uma mensagem à sessão (entra na frente: a lista é da mais nova para a mais antiga). */
+  addMessage(sessionId: string, message: Record<string, unknown> & { id: string }): void {
+    const list = this.messages.get(sessionId) ?? [];
+    list.unshift(message);
+    this.messages.set(sessionId, list);
+  }
+
+  /** Pedidos que não são GET (a observação da fonte nunca deve fazer nenhum). */
   nonGetRequests(): FakeRequest[] {
     return this.requests.filter((r) => r.method !== 'GET');
   }
@@ -95,29 +111,109 @@ export class FakeOpenCode {
   private handle(req: IncomingMessage, res: ServerResponse): void {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1');
     const auth = req.headers.authorization;
-    this.requests.push({ method: req.method ?? '', path: url.pathname, ...(auth ? { auth } : {}) });
+    const record: FakeRequest = { method: req.method ?? '', path: url.pathname, ...(auth ? { auth } : {}) };
+    this.requests.push(record);
     if (this.opts.password !== undefined && auth !== this.expectedAuth()) {
       return this.json(res, 401, { _tag: 'UnauthorizedError', message: 'Unauthorized' });
     }
-    if (req.method !== 'GET') return this.json(res, 405, { message: 'método não permitido nesta fixture' });
-    if (url.pathname === '/api/info') return this.json(res, 200, { version: this.opts.version ?? '2.1.0', pid: 1, urls: [this.url], paths: { tmp: '/tmp' } });
-    if (url.pathname === '/api/event') return this.openStream(res);
-    if (url.pathname === '/api/session/active') {
-      const data = Object.fromEntries([...this.active].map((id) => [id, { type: 'running' }]));
-      return this.json(res, 200, { data });
+    void this.readBody(req).then((body) => {
+      if (body !== undefined) record.body = body;
+      this.route(req.method ?? 'GET', url, body, res);
+    });
+  }
+
+  private route(method: string, url: URL, body: unknown, res: ServerResponse): void {
+    const input = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
+    if (method === 'GET') {
+      if (url.pathname === '/api/info') return this.json(res, 200, { version: this.opts.version ?? '2.1.0', pid: 1, urls: [this.url], paths: { tmp: '/tmp' } });
+      if (url.pathname === '/api/event') return this.openStream(res);
+      if (url.pathname === '/api/session/active') {
+        const data = Object.fromEntries([...this.active].map((id) => [id, { type: 'running' }]));
+        return this.json(res, 200, { data });
+      }
+      if (url.pathname === '/api/session') {
+        const limit = Number(url.searchParams.get('limit') ?? 50);
+        const data = [...this.sessions.values()].sort((a, b) => b.updated - a.updated).slice(0, limit).map((s) => this.info(s));
+        return this.json(res, 200, { data, cursor: { previous: null, next: null } });
+      }
+      const msgs = /^\/api\/session\/([^/]+)\/message$/.exec(url.pathname);
+      if (msgs) {
+        const id = decodeURIComponent(msgs[1]!);
+        if (!this.sessions.has(id)) return this.notFound(res, id);
+        const limit = Number(url.searchParams.get('limit') ?? 200);
+        return this.json(res, 200, { data: (this.messages.get(id) ?? []).slice(0, limit) });
+      }
+      const m = /^\/api\/session\/([^/]+)$/.exec(url.pathname);
+      if (m) {
+        const s = this.sessions.get(decodeURIComponent(m[1]!));
+        if (!s) return this.notFound(res, m[1]!);
+        return this.json(res, 200, { data: this.info(s) });
+      }
+      return this.json(res, 404, { message: 'não existe nesta fixture' });
     }
-    if (url.pathname === '/api/session') {
-      const limit = Number(url.searchParams.get('limit') ?? 50);
-      const data = [...this.sessions.values()].sort((a, b) => b.updated - a.updated).slice(0, limit).map((s) => this.info(s));
-      return this.json(res, 200, { data, cursor: { previous: null, next: null } });
-    }
-    const m = /^\/api\/session\/([^/]+)$/.exec(url.pathname);
-    if (m) {
-      const s = this.sessions.get(decodeURIComponent(m[1]));
-      if (!s) return this.json(res, 404, { _tag: 'SessionNotFoundError', sessionID: m[1], message: 'Session not found' });
+    if (method === 'POST' && url.pathname === '/api/session') {
+      const location = (input.location && typeof input.location === 'object' ? input.location : {}) as Record<string, unknown>;
+      const directory = typeof location.directory === 'string' ? location.directory : '/tmp';
+      const id = `ses_fake_${++this.sessionSeq}`;
+      const now = Date.now();
+      const s: FakeSession = { id, directory, created: now, updated: now, ...(typeof input.title === 'string' ? { title: input.title } : {}) };
+      this.sessions.set(id, s);
       return this.json(res, 200, { data: this.info(s) });
     }
-    return this.json(res, 404, { message: 'não existe nesta fixture' });
+    const action = /^\/api\/session\/([^/]+)\/(prompt|interrupt)$/.exec(url.pathname);
+    if (method === 'POST' && action) {
+      const id = decodeURIComponent(action[1]!);
+      if (!this.sessions.has(id)) return this.notFound(res, id);
+      if (action[2] === 'prompt') {
+        this.active.add(id);
+        return this.json(res, 200, { data: true });
+      }
+      const had = this.active.delete(id);
+      if (had) this.interrupted.add(id);
+      return this.json(res, 200, { interrupted: had });
+    }
+    const patch = /^\/api\/session\/([^/]+)$/.exec(url.pathname);
+    if (method === 'PATCH' && patch) {
+      const s = this.sessions.get(decodeURIComponent(patch[1]!));
+      if (!s) return this.notFound(res, patch[1]!);
+      if (input.archived === true) {
+        s.archived = Date.now();
+        this.active.delete(s.id);
+      }
+      s.updated = Date.now();
+      return this.json(res, 200, { data: this.info(s) });
+    }
+    if (method === 'DELETE' && patch) {
+      const id = decodeURIComponent(patch[1]!);
+      if (!this.sessions.delete(id)) return this.notFound(res, id);
+      this.messages.delete(id);
+      this.active.delete(id);
+      res.writeHead(204).end();
+      return;
+    }
+    return this.json(res, 405, { message: 'ação não suportada nesta fixture' });
+  }
+
+  private notFound(res: ServerResponse, sessionID: string): void {
+    this.json(res, 404, { _tag: 'SessionNotFoundError', sessionID, message: 'Session not found' });
+  }
+
+  private readBody(req: IncomingMessage): Promise<unknown> {
+    if (req.method === 'GET' || req.method === 'HEAD') return Promise.resolve(undefined);
+    return new Promise((ok) => {
+      let raw = '';
+      req.setEncoding('utf8');
+      req.on('data', (c: string) => (raw += c));
+      req.on('end', () => {
+        if (!raw.trim()) return ok(undefined);
+        try {
+          ok(JSON.parse(raw));
+        } catch {
+          ok(undefined);
+        }
+      });
+      req.on('error', () => ok(undefined));
+    });
   }
 
   private expectedAuth(): string {

@@ -41,7 +41,7 @@ export const KEEP_MS = 10 * 60_000;
 const MAX_OPEN = 5;
 const ERROR_MAX = 300;
 
-export type SpawnProvider = 'claude' | 'agy';
+export type SpawnProvider = 'claude' | 'agy' | 'opencode';
 
 export interface SpawnRequest {
   folder: string;
@@ -78,7 +78,7 @@ export function parseSpawn(raw: unknown): SpawnRequest | { error: string } {
   const folder = typeof r.folder === 'string' ? r.folder.trim() : '';
   const prompt = typeof r.prompt === 'string' ? r.prompt.replace(/\s+$/, '') : '';
   const pRaw = typeof r.provider === 'string' ? r.provider.trim().toLowerCase() : '';
-  const provider: SpawnProvider | undefined = pRaw === 'agy' || pRaw === 'antigravity' ? 'agy' : pRaw === 'claude' ? 'claude' : undefined;
+  const provider: SpawnProvider | undefined = pRaw === 'agy' || pRaw === 'antigravity' ? 'agy' : pRaw === 'claude' ? 'claude' : pRaw === 'opencode' ? 'opencode' : undefined;
   if (!folder || folder.length > FOLDER_MAX || folder.includes('\0') || !(isAbsolute(folder) || /^[A-Za-z]:[\\/]/.test(folder))) {
     return { error: tr('escolha uma pasta (caminho absoluto, ex.: /Users/voce/projeto)') };
   }
@@ -185,6 +185,11 @@ export interface SpawnServiceOptions {
   opener?: Opener;
   /** Modo Node: roda em segundo plano antes de cair no app (ausente = só o app). */
   cli?: CliRunner;
+  /**
+   * OpenCode ligado: cria a sessão e manda o pedido direto na API do servidor dele (funciona no Node e no Docker, sem o
+   * auxiliar do host). Ausente = o provedor OpenCode não aparece como opção.
+   */
+  opencode?: (req: SpawnRequest, files: readonly Attachment[]) => Promise<CliResult>;
   /** Confere a pasta antes de abrir no modo direto (padrão: statSync). */
   folderProblem?: (folder: string) => string | undefined;
   /** Anexos enviados antes do pedido (POST /api/spawn/attachments); ausente = pedidos sem anexos. */
@@ -206,9 +211,9 @@ export class SpawnService {
     this.now = opts.now ?? Date.now;
   }
 
-  /** Dá para abrir agora: modo direto, ou o auxiliar do host passou há pouco. */
+  /** Dá para abrir agora: modo direto, OpenCode ligado, ou o auxiliar do host passou há pouco. */
   available(): boolean {
-    return !!this.opts.opener || this.now() - this.hostSeenAt <= HOST_PRESENCE_MS;
+    return !!this.opts.opener || !!this.opts.opencode || this.now() - this.hostSeenAt <= HOST_PRESENCE_MS;
   }
 
   mode(): 'direct' | 'host' {
@@ -219,7 +224,10 @@ export class SpawnService {
     this.prune();
     const req = parseSpawn(raw);
     if ('error' in req) return { error: 'invalid', reason: req.error };
-    if (!this.available()) {
+    // O OpenCode sai pela API do servidor dele; as outras ferramentas precisam do auxiliar do host (ou do modo Node).
+    const direct = req.provider === 'opencode' ? this.opts.opencode : undefined;
+    if (req.provider === 'opencode' && !direct) return { error: 'unavailable', reason: tr('o OpenCode não está ligado no servidor') };
+    if (!direct && !this.available()) {
       return { error: 'unavailable', reason: tr('o auxiliar do computador não está rodando: deixe npm run codex:bridge no ar (o Habblaud está no Docker)') };
     }
     let open = 0;
@@ -236,7 +244,8 @@ export class SpawnService {
     const info: SpawnInfo = { id: this.opts.newId?.() ?? randomUUID(), folder: req.folder, ...(req.provider ? { provider: req.provider } : {}), status: 'queued' };
     const entry: Entry = { info, req, files, at: this.now() };
     this.entries.set(info.id, entry);
-    if (this.opts.opener) void this.openDirect(entry, this.opts.opener);
+    if (direct) void this.openOpencode(entry, direct);
+    else if (this.opts.opener) void this.openDirect(entry, this.opts.opener);
     return { spawn: { ...info } };
   }
 
@@ -276,6 +285,25 @@ export class SpawnService {
         x.ok === true ? { ok: true, how, ...(note ? { note } : {}) } : { ok: false, error: typeof x.error === 'string' && x.error ? x.error.slice(0, ERROR_MAX) : tr('o auxiliar não abriu o app') },
       );
     }
+  }
+
+  /** OpenCode: a sessão nasce na API do servidor dele; não há `open` nem espera do auxiliar. */
+  private async openOpencode(e: Entry, run: NonNullable<SpawnServiceOptions['opencode']>): Promise<void> {
+    e.info.status = 'sent';
+    // No modo Node a pasta é a daqui e dá para conferir; no Docker o caminho é o do host (quem valida é o OpenCode).
+    if (this.opts.opener) {
+      const problem = (this.opts.folderProblem ?? folderProblem)(e.req.folder);
+      if (problem) return this.resolve(e, { ok: false, error: problem });
+    }
+    const files = e.files.map((f) => ({ ...f }));
+    this.dropFiles(e);
+    let r: CliResult;
+    try {
+      r = await run(e.req, files);
+    } catch (err) {
+      r = { ok: false, error: tr('o OpenCode não respondeu ({0})', [String((err as Error)?.message ?? err)]).slice(0, ERROR_MAX) };
+    }
+    this.resolve(e, r.ok ? { ok: true, how: 'cli' } : r);
   }
 
   private async openDirect(e: Entry, opener: Opener): Promise<void> {

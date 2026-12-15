@@ -8,7 +8,10 @@
 //
 // Servidor fora do ar (é sob demanda e desliga sozinho depois de 30 min sem sessão ocupada): a fonte tenta de novo com
 // backoff, avisa uma vez por queda e, depois de OFFLINE_GRACE_MS, os agentes dela somem (como sessão fechada). Ao voltar,
-// o boot refaz o escritório. A fonte só lê (GET e /api/event): nunca manda prompt, comando ou permissão.
+// o boot refaz o escritório. A fonte só lê (GET e /api/event); as escritas vêm das ações do usuário no escritório:
+// - o terminal (GET /api/agents/:id/terminal) mostra a conversa pela API de mensagens (conversation());
+// - "Encerrar" interrompe o turno e arquiva a sessão (stopSession);
+// - "Novo agente" com o provedor OpenCode cria a sessão e manda o pedido (startSession).
 //
 // Limites conhecidos: uma sessão ociosa há mais de RECENT_MS sai do escritório até voltar a trabalhar; um vínculo com o
 // Claude Code só é visto se a sessão do Claude já estiver no escritório quando a sessão do OpenCode entra.
@@ -19,9 +22,10 @@ import type { AccountsService } from '../../accounts/service';
 import { errMsg, log } from '../../log';
 import type { Office } from '../../model/office';
 import { SPECIAL } from '../../../shared/activity';
-import type { AgentSource } from '../source';
+import type { AgentConversation, AgentSource } from '../source';
 import { describeOpenCodeTool } from './activity';
 import { OpenCodeClient, OpenCodeHttpError, OpenCodeStallError, readSse, type OpenCodeSessionInfo } from './client';
+import { OpenCodeConversation } from './conversation';
 
 /** Sessão sem atividade e parada há mais que isto sai do escritório. */
 export const RECENT_MS = 30 * 60_000;
@@ -59,6 +63,13 @@ export interface OpenCodeSourceOptions {
   now?: () => number;
   fetch?: typeof fetch;
   timing?: Partial<OpenCodeTiming>;
+}
+
+/** Anexo do "Novo agente" (o mesmo AttachmentStore do resto do escritório). */
+export interface OpenCodeAttachment {
+  name: string;
+  type: string;
+  data: Buffer;
 }
 
 /** Uma sessão do OpenCode conhecida pela fonte (dentro ou fora do escritório). */
@@ -152,9 +163,52 @@ export class OpenCodeSource implements AgentSource {
     return [info];
   }
 
-  /** Sem arquivo de transcript: o terminal desta fonte fica para depois (o parser padrão não se aplica). */
+  /** Sem arquivo de transcript: a conversa do terminal vem da API de mensagens (conversation()). */
   transcriptPathOf(_agentId: string): undefined {
     return undefined;
+  }
+
+  /** A conversa ao vivo de uma sessão que está (ou esteve) no escritório. */
+  conversation(agentId: string): AgentConversation | undefined {
+    for (const t of this.tracks.values()) {
+      if (t.key === agentId) return new OpenCodeConversation({ client: this.client, sessionId: t.id, agentId });
+    }
+    return undefined;
+  }
+
+  /**
+   * "Novo agente" no OpenCode: cria a sessão na pasta e manda o pedido (com os anexos como data: URL, até 20 MB cada).
+   * Sem pedido, só a sessão vazia (o usuário escreve pela caixa de mensagem). Nunca lança.
+   */
+  async startSession(input: { folder: string; prompt: string; attachments?: readonly OpenCodeAttachment[] }): Promise<{ ok: true; id: string } | { ok: false; error: string }> {
+    try {
+      const session = await this.client.createSession({ directory: input.folder, ...(sessionTitle(input.prompt) ? { title: sessionTitle(input.prompt)! } : {}) });
+      const text = input.prompt.replace(/\s+$/, '');
+      const files = (input.attachments ?? []).map((a) => ({ uri: `data:${a.type};base64,${a.data.toString('base64')}`, name: a.name }));
+      if (text || files.length) await this.client.prompt(session.id, { text, ...(files.length ? { files } : {}) });
+      return { ok: true, id: session.id };
+    } catch (err) {
+      return { ok: false, error: actionError(err) };
+    }
+  }
+
+  /**
+   * "Encerrar" no OpenCode: interrompe o turno (se houver) e arquiva a sessão. A conversa fica guardada no servidor; o
+   * agente sai do escritório na hora. Nunca lança.
+   */
+  async stopSession(sessionId: string): Promise<{ ok: true } | { ok: false; error: string }> {
+    try {
+      await this.client.interrupt(sessionId);
+      await this.client.archive(sessionId);
+      this.forget(sessionId);
+      return { ok: true };
+    } catch (err) {
+      if (err instanceof OpenCodeHttpError && err.status === 404) {
+        this.forget(sessionId);
+        return { ok: false, error: tr('a sessão já não está aberta no OpenCode') };
+      }
+      return { ok: false, error: actionError(err) };
+    }
   }
 
   // ---------------------------------------------------------------- conexão
@@ -282,6 +336,15 @@ export class OpenCodeSource implements AgentSource {
     }
     if (ev.type === 'session.deleted') {
       this.forget(sid);
+      return;
+    }
+    // Arquivada (pelo escritório ou pela TUI): sai do escritório; a conversa fica guardada no servidor.
+    if (ev.type === 'session.archived') {
+      this.forget(sid);
+      return;
+    }
+    if (ev.type === 'session.unarchived') {
+      void this.fetchUnknown(sid);
       return;
     }
     const t = this.tracks.get(sid);
@@ -579,4 +642,18 @@ function describeError(err: unknown): string {
   if (err instanceof OpenCodeStallError) return tr('sem dados por muito tempo');
   const cause = (err as { cause?: { code?: unknown } } | null)?.cause?.code;
   return typeof cause === 'string' ? cause : errMsg(err);
+}
+
+/** Erro de uma ação do usuário (sessão nova, encerrar): o motivo do servidor entra na frase quando ele manda um. */
+function actionError(err: unknown): string {
+  const why = describeError(err);
+  const detail = err instanceof OpenCodeHttpError ? err.detail : '';
+  return (detail ? tr('o OpenCode recusou o pedido ({0}): {1}', [why, detail]) : tr('o OpenCode não respondeu ({0})', [why])).slice(0, 300);
+}
+
+/** Título da sessão nova: o começo da primeira linha do pedido, como o "Habblaud: …" do Claude Code. */
+function sessionTitle(prompt: string): string | undefined {
+  const line = prompt.split('\n').map((l) => l.trim()).find(Boolean);
+  if (!line) return undefined;
+  return line.length > 60 ? `${line.slice(0, 59)}…` : line;
 }

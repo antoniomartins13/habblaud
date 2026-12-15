@@ -254,7 +254,7 @@ docker:up` detecta a senha, monta **só esse arquivo** (somente leitura) e passa
 
 No modo Node, ou com um servidor já rodando em outro endereço, defina `HABBLAUD_OPENCODE_URL` (por exemplo
 `http://127.0.0.1:4096`) e `HABBLAUD_OPENCODE_PASSWORD_FILE` (ou `HABBLAUD_OPENCODE_PASSWORD`); veja
-[Configuração](#configuração). O Habblaud só lê do servidor (nunca manda prompt, comando ou permissão). Quando ele
+[Configuração](#configuração). O Habblaud observa o servidor e, quando você pede no escritório, também age nele: o painel do agente mostra a conversa da sessão ao vivo, **Encerrar** interrompe o turno e arquiva a sessão (a conversa fica guardada no OpenCode) e **Novo agente** cria a sessão e manda o pedido. Quando ele
 some, os agentes saem do escritório e voltam quando ele volta.
 
 O `codex` no terminal, que roda as sessões num servidor em segundo plano (o daemon do app-server), também pode ser

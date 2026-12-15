@@ -19,11 +19,14 @@ import { parseRegistryEntry, type RegistryEntry } from '../sources/registry';
 import { HOST_PRESENCE_MS } from './spawn';
 
 export type StopStatus = 'queued' | 'sent' | 'stopped' | 'failed';
-/** Como o auxiliar encerrou: `claude stop` (segundo plano) ou sinal no processo (terminal). */
-export type StopHow = 'job' | 'signal';
+/** Como encerrou: `claude stop` (segundo plano), sinal no processo (terminal) ou a API do OpenCode. */
+export type StopHow = 'job' | 'signal' | 'api';
 
-/** De quem é a sessão: Claude Code (registro em <conta>/sessions) ou Antigravity (processo agy da conversa). */
-export type StopProvider = 'claude' | 'antigravity';
+/**
+ * De quem é a sessão: Claude Code (registro em <conta>/sessions), Antigravity (processo agy da conversa) ou OpenCode
+ * (a própria API do servidor dele, sem passar pelo auxiliar do host).
+ */
+export type StopProvider = 'claude' | 'antigravity' | 'opencode';
 
 export interface StopInfo {
   id: string;
@@ -60,6 +63,11 @@ export interface StopServiceOptions {
   newId?: () => string;
   /** O auxiliar não achou o processo da sessão (ela já tinha saído): o escritório tira o agente fantasma. */
   onGone?: (sessionId: string, provider: StopProvider) => void;
+  /**
+   * Encerra uma sessão do OpenCode direto pela API do servidor dele (interromper + arquivar), sem o auxiliar do host.
+   * Ausente = o OpenCode não está ligado nesta instalação.
+   */
+  opencode?: (sessionId: string) => Promise<{ ok: true } | { ok: false; error: string }>;
 }
 
 export class StopService {
@@ -71,23 +79,51 @@ export class StopService {
     this.now = opts.now ?? Date.now;
   }
 
-  /** O auxiliar do host passou há pouco. */
-  available(): boolean {
-    return this.now() - this.hostSeenAt <= HOST_PRESENCE_MS;
+  /**
+   * Dá para encerrar agora: o OpenCode responde pela própria API; as outras ferramentas precisam do auxiliar do host.
+   * Sem provedor, responde se algum caminho está disponível.
+   */
+  available(provider?: StopProvider): boolean {
+    if (provider === 'opencode') return !!this.opts.opencode;
+    if (provider) return this.now() - this.hostSeenAt <= HOST_PRESENCE_MS;
+    return !!this.opts.opencode || this.now() - this.hostSeenAt <= HOST_PRESENCE_MS;
   }
 
   submit(sessionId: string, provider: StopProvider = 'claude'): StopSubmit {
     this.prune();
     if (!SESSION_ID.test(sessionId)) return { error: 'invalid', reason: tr('sessão inválida') };
-    if (!this.available()) {
+    const direct = provider === 'opencode' ? this.opts.opencode : undefined;
+    if (provider === 'opencode' && !direct) return { error: 'unavailable', reason: tr('o OpenCode não está ligado no servidor') };
+    if (!direct && !this.available(provider)) {
       return { error: 'unavailable', reason: tr('o auxiliar do computador não está rodando: deixe npm run codex:bridge no ar (o Habblaud está no Docker)') };
     }
     for (const e of this.entries.values()) {
       if (e.info.sessionId === sessionId && (e.info.status === 'queued' || e.info.status === 'sent')) return { stop: { ...e.info } };
     }
-    const info: StopInfo = { id: this.opts.newId?.() ?? randomUUID(), sessionId, ...(provider !== 'claude' ? { provider } : {}), status: 'queued' };
-    this.entries.set(info.id, { info, at: this.now() });
+    const info: StopInfo = { id: this.opts.newId?.() ?? randomUUID(), sessionId, ...(provider !== 'claude' ? { provider } : {}), status: direct ? 'sent' : 'queued' };
+    const entry: Entry = { info, at: this.now() };
+    this.entries.set(info.id, entry);
+    if (direct) void this.runDirect(entry, direct);
     return { stop: { ...info } };
+  }
+
+  /** Encerramento direto (OpenCode): o pedido já sai como `sent` e a resposta atualiza a entrada. */
+  private async runDirect(e: Entry, run: (sessionId: string) => Promise<{ ok: true } | { ok: false; error: string }>): Promise<void> {
+    let r: { ok: true } | { ok: false; error: string };
+    try {
+      r = await run(e.info.sessionId);
+    } catch (err) {
+      r = { ok: false, error: tr('o OpenCode não respondeu ({0})', [String((err as Error)?.message ?? err)]).slice(0, ERROR_MAX) };
+    }
+    if (e.info.status !== 'sent') return;
+    if (r.ok) {
+      e.info.status = 'stopped';
+      e.info.how = 'api';
+    } else {
+      e.info.status = 'failed';
+      e.info.error = r.error.slice(0, ERROR_MAX);
+    }
+    e.at = this.now();
   }
 
   get(id: string): StopInfo | undefined {

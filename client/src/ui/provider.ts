@@ -18,11 +18,11 @@ export const PROVIDER_NAME: Record<Provider, string> = {
 };
 
 /**
- * O terminal do escritório mostra o transcript do Claude Code, o rollout do Codex e a conversa do agy; as outras
- * ferramentas ainda não têm conversa para ele ler.
+ * O terminal do escritório mostra o transcript do Claude Code, o rollout do Codex, a conversa do agy e as mensagens da
+ * sessão do OpenCode; as outras ferramentas ainda não têm conversa para ele ler.
  */
 export function hasTerminal(provider: Provider): boolean {
-  return provider === 'claude' || provider === 'codex' || provider === 'antigravity';
+  return provider === 'claude' || provider === 'codex' || provider === 'antigravity' || provider === 'opencode';
 }
 
 /** Por que o terminal não abre para um agente desta ferramenta. */

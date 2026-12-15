@@ -1,5 +1,6 @@
-// Cliente do servidor do OpenCode (API v2, `opencode serve` 2.x): GETs de leitura e o stream SSE de /api/event. A fonte
-// só observa: nunca manda pedido que ocupe o servidor (prompt, comando, permissão, interrupção).
+// Cliente do servidor do OpenCode (API v2, `opencode serve` 2.x): GETs de leitura e o stream SSE de /api/event para a
+// fonte observar. As escritas (sessão nova, prompt, interromper, arquivar) só saem por ação do usuário no escritório
+// (Novo agente e Encerrar), nunca pela observação.
 import { tr } from '../../../shared/i18n';
 
 /** Timeout dos GETs (o stream de eventos não tem: a fonte detecta a conexão parada pelo STALL_MS do readSse). */
@@ -18,9 +19,45 @@ export interface OpenCodeSessionInfo {
   time?: { created?: number; updated?: number; archived?: number };
 }
 
-/** Resposta HTTP que não é 2xx (o status basta para decidir; nada do corpo sai no log). */
+/** Uma parte do conteúdo de uma mensagem (texto, raciocínio, ferramenta). */
+export interface OpenCodePart {
+  type: string;
+  id?: string;
+  name?: string;
+  text?: string;
+  executed?: boolean;
+  time?: { created?: number; completed?: number };
+  state?: {
+    status?: string;
+    input?: Record<string, unknown>;
+    content?: Array<{ type?: string; text?: string }>;
+    error?: unknown;
+  };
+}
+
+/** Mensagem da sessão (Session.Message.Info): só os campos que o terminal usa. */
+export interface OpenCodeMessage {
+  id: string;
+  type: string;
+  time?: { created?: number };
+  text?: string;
+  /** Preenchido quando o turno terminou (completed, interrupted, failed...); ausente enquanto roda. */
+  finish?: string;
+  content?: OpenCodePart[];
+}
+
+/** Arquivo anexado a um prompt (vira data: URL; até 20 MB no servidor do OpenCode). */
+export interface OpenCodePromptFile {
+  uri: string;
+  name?: string;
+}
+
+/** Resposta HTTP que não é 2xx (o status basta para decidir; o começo do corpo, quando útil, vai na mensagem). */
 export class OpenCodeHttpError extends Error {
-  constructor(readonly status: number) {
+  constructor(
+    readonly status: number,
+    readonly detail = '',
+  ) {
     super(`HTTP ${status}`);
   }
 }
@@ -83,17 +120,79 @@ export class OpenCodeClient {
     return res.body;
   }
 
+  /**
+   * As mensagens da sessão, da mais nova para a mais antiga (GET /api/session/:id/message). É a conversa inteira que o
+   * terminal mostra e que o detalhe da última mensagem usa; o servidor devolve no máximo `limit`.
+   */
+  async messages(id: string, limit = 200): Promise<OpenCodeMessage[]> {
+    const res = await this.get(`/api/session/${encodeURIComponent(id)}/message`, { limit: String(limit) });
+    const body = (await res.json()) as { data?: unknown };
+    return Array.isArray(body.data) ? (body.data as OpenCodeMessage[]) : [];
+  }
+
+  /** Cria uma sessão nova numa pasta (POST /api/session). Sem título, o servidor batiza com o começo do pedido. */
+  async createSession(input: { directory: string; title?: string }): Promise<OpenCodeSessionInfo> {
+    const res = await this.send('POST', '/api/session', {
+      location: { directory: input.directory },
+      ...(input.title ? { title: input.title } : {}),
+    });
+    const body = (await res.json()) as { data?: OpenCodeSessionInfo };
+    if (!body.data?.id) throw new Error(tr('o OpenCode não devolveu a sessão criada'));
+    return body.data;
+  }
+
+  /** Manda um prompt na sessão e já começa o turno (resume: true; o padrão do servidor seria só enfileirar). */
+  async prompt(id: string, input: { text: string; files?: readonly OpenCodePromptFile[] }): Promise<void> {
+    await this.send('POST', `/api/session/${encodeURIComponent(id)}/prompt`, {
+      text: input.text,
+      ...(input.files?.length ? { files: input.files } : {}),
+      resume: true,
+    });
+  }
+
+  /** Interrompe o turno em andamento (POST /api/session/:id/interrupt). Devolve se havia um turno para interromper. */
+  async interrupt(id: string): Promise<boolean> {
+    const res = await this.send('POST', `/api/session/${encodeURIComponent(id)}/interrupt`);
+    const body = (await res.json().catch(() => ({}))) as { interrupted?: unknown };
+    return body.interrupted === true;
+  }
+
+  /** Arquiva a sessão (PATCH /api/session/:id): sai do escritório e do histórico; a conversa fica guardada. */
+  async archive(id: string): Promise<void> {
+    await this.send('PATCH', `/api/session/${encodeURIComponent(id)}`, { archived: true });
+  }
+
   private async get(path: string, query?: Record<string, string>, o: { signal?: AbortSignal; accept?: string; timeout?: boolean } = {}): Promise<Response> {
+    return this.request('GET', path, { query, ...o });
+  }
+
+  /** POST/PATCH com corpo JSON (as ações do usuário: sessão nova, prompt, interrupção, arquivar). */
+  private async send(method: 'POST' | 'PATCH' | 'DELETE', path: string, body?: unknown, o: { signal?: AbortSignal; timeout?: boolean } = {}): Promise<Response> {
+    return this.request(method, path, { ...o, body });
+  }
+
+  private async request(
+    method: string,
+    path: string,
+    o: { query?: Record<string, string>; body?: unknown; signal?: AbortSignal; accept?: string; timeout?: boolean } = {},
+  ): Promise<Response> {
     const url = new URL(path, this.opts.url);
-    for (const [k, v] of Object.entries(query ?? {})) url.searchParams.set(k, v);
+    for (const [k, v] of Object.entries(o.query ?? {})) url.searchParams.set(k, v);
     const headers: Record<string, string> = { Accept: o.accept ?? 'application/json' };
+    if (o.body !== undefined) headers['Content-Type'] = 'application/json';
     if (this.opts.password !== undefined) headers.Authorization = `Basic ${Buffer.from(`opencode:${this.opts.password}`).toString('base64')}`;
     const timeout = o.timeout === false ? undefined : AbortSignal.timeout(REQUEST_TIMEOUT_MS);
     const signal = o.signal && timeout ? AbortSignal.any([o.signal, timeout]) : (o.signal ?? timeout);
-    const res = await this.fetchImpl(url, { headers, ...(signal ? { signal } : {}) });
+    const res = await this.fetchImpl(url, {
+      method,
+      headers,
+      ...(o.body !== undefined ? { body: JSON.stringify(o.body) } : {}),
+      ...(signal ? { signal } : {}),
+    });
     if (!res.ok) {
-      await res.body?.cancel().catch(() => undefined);
-      throw new OpenCodeHttpError(res.status);
+      // O corpo costuma trazer { message }: só o começo, e nunca o eco de credenciais.
+      const detail = await res.text().catch(() => '');
+      throw new OpenCodeHttpError(res.status, detail.replace(/\s+/g, ' ').trim().slice(0, 200));
     }
     return res;
   }

@@ -611,8 +611,8 @@ export function createApiHandler(deps: ApiDeps): (req: IncomingMessage, res: Ser
             const a = typeof agentId === 'string' ? deps.office.get(agentId) : undefined;
             if (!a) return sendJson(res, 404, { error: tr('agente desconhecido') });
             const provider = a.provider ?? 'claude';
-            if (a.kind !== 'main' || (provider !== 'claude' && provider !== 'antigravity')) {
-              return sendJson(res, 400, { error: tr('só dá para encerrar sessões principais do Claude Code ou do agy') });
+            if (a.kind !== 'main' || (provider !== 'claude' && provider !== 'antigravity' && provider !== 'opencode')) {
+              return sendJson(res, 400, { error: tr('só dá para encerrar sessões principais do Claude Code, do agy ou do OpenCode') });
             }
             // Fase do runner do pipeline: quem encerra é o pipeline (RECUPERAR), nunca o escritório.
             if (a.pipelinePhase) return sendJson(res, 409, { error: tr('sessão do runner do pipeline: não é encerrada pelo escritório') });

@@ -51,6 +51,46 @@ describe('StopService (servidor)', () => {
     expect(s.submit('../../etc/passwd')).toMatchObject({ error: 'invalid' });
     expect(s.submit('$(rm -rf ~)')).toMatchObject({ error: 'invalid' });
   });
+
+  it('OpenCode encerra direto pela API, sem o auxiliar do host: sent → stopped (how api)', async () => {
+    const calls: string[] = [];
+    let clock = 1_000;
+    const s = new StopService({ now: () => clock, newId: () => 'oc1', opencode: async (sid) => (calls.push(sid), { ok: true }) });
+    expect(s.available()).toBe(true);
+    expect(s.available('opencode')).toBe(true);
+    expect(s.available('claude')).toBe(false);
+    expect(s.submit(SID, 'opencode')).toEqual({ stop: { id: 'oc1', sessionId: SID, provider: 'opencode', status: 'sent' } });
+    await new Promise((ok) => setTimeout(ok, 0));
+    expect(s.get('oc1')).toEqual({ id: 'oc1', sessionId: SID, provider: 'opencode', status: 'stopped', how: 'api' });
+    expect(calls).toEqual([SID]);
+    expect(s.poll()).toEqual([]);
+  });
+
+  it('OpenCode recusando ou sem resposta vira failed com o motivo (o botão mostra)', async () => {
+    const s = new StopService({ now: () => 1_000, newId: () => 'oc1', opencode: async () => ({ ok: false, error: 'a sessão já não está aberta no OpenCode' }) });
+    s.submit(SID, 'opencode');
+    await new Promise((ok) => setTimeout(ok, 0));
+    expect(s.get('oc1')).toMatchObject({ status: 'failed', error: 'a sessão já não está aberta no OpenCode' });
+
+    const t = new StopService({
+      now: () => 1_000,
+      newId: () => 'oc2',
+      opencode: async () => {
+        throw new Error('ECONNREFUSED');
+      },
+    });
+    t.submit(SID, 'opencode');
+    await new Promise((ok) => setTimeout(ok, 0));
+    expect(t.get('oc2')).toMatchObject({ status: 'failed' });
+    expect(t.get('oc2')?.error).toMatch(/ECONNREFUSED/);
+  });
+
+  it('OpenCode desligado: o encerramento dele é recusado mesmo com o auxiliar do host no ar', () => {
+    const s = new StopService({ now: () => 1_000 });
+    s.poll();
+    expect(s.submit(SID, 'opencode')).toMatchObject({ error: 'unavailable' });
+    expect(s.available('opencode')).toBe(false);
+  });
 });
 
 describe('stopSession (auxiliar do host)', () => {

@@ -142,7 +142,8 @@ const office = new Office({
   roomAlias: (path) => roomAliases.get(path),
   roomGroup: roomGroups ? (cwd) => roomGroups.group(cwd) : undefined,
   // Criado mais abaixo (depende da liberação do terminal): só é chamado depois do boot.
-  stop: () => stop?.available() === true,
+  stop: () => stop?.available('claude') === true,
+  stopOpencode: () => stop?.available('opencode') === true,
   pendingRoom: roomGroups ? (p) => roomGroups.roomForTask(p.task, p.entrega) : undefined,
   roomTitles: config.roomTitles,
   version: config.version,
@@ -253,7 +254,12 @@ if (worldUplink && worldSocial) {
 // Terminal: só existe com bind local (ver terminalOffReason em config.ts).
 // Cada agente com o parser da ferramenta dele (o do Claude Code por padrão).
 const terminals = config.terminal
-  ? new TerminalStreams({ office, transcriptPathOf: (id) => agents.transcriptPathOf(id), parserFor: (id) => agents.parserFor(id) })
+  ? new TerminalStreams({
+      office,
+      transcriptPathOf: (id) => agents.transcriptPathOf(id),
+      parserFor: (id) => agents.parserFor(id),
+      conversationFor: (id) => agents.conversationOf(id),
+    })
   : undefined;
 // Histórico do terminal (sessões recentes, abertas ou encerradas, de todas as ferramentas): mesma trava.
 const history = config.terminal
@@ -374,15 +380,31 @@ const codexBin = config.messages && !config.inDocker ? findCodexBin(process.env)
 const ptyFlag = process.env.HABBLAUD_PTY?.trim();
 const ptyOptIn = isTruthy(ptyFlag);
 // Novo agente pelo escritório (sessão do Claude Code em segundo plano, ou a tela do app do Claude preenchida): a
-// liberação acima mais a trava das mensagens. No Docker, quem roda é o auxiliar do host (npm run codex:bridge).
-const spawnOn = config.messages && ptyOptIn;
+// liberação acima mais a trava das mensagens. No Docker, quem roda é o auxiliar do host (npm run codex:bridge). O
+// OpenCode é a exceção: a sessão nasce pela API do servidor dele, então funciona do mesmo jeito no Node e no Docker.
+const ptyOn = config.messages && ptyOptIn;
+const spawnOn = ptyOn || (config.messages && !!opencode);
 const attachments = spawnOn ? new AttachmentStore() : undefined;
 const spawnBin = config.inDocker ? undefined : runnableClaudeBin(process.env);
 const spawn = spawnOn
-  ? new SpawnService(config.inDocker ? { attachments } : { opener: createOpener(), cli: spawnBin ? createCliRunner(spawnBin) : undefined, attachments })
+  ? new SpawnService(
+      config.inDocker
+        ? { attachments, ...(opencode ? { opencode: (req, files) => opencode.startSession({ folder: req.folder, prompt: req.prompt, attachments: files }) } : {}) }
+        : {
+            opener: createOpener(),
+            cli: spawnBin ? createCliRunner(spawnBin) : undefined,
+            attachments,
+            ...(opencode ? { opencode: (req, files) => opencode.startSession({ folder: req.folder, prompt: req.prompt, attachments: files }) } : {}),
+          },
+    )
   : undefined;
-// Encerrar pelo escritório: no Docker, pelo mesmo auxiliar do host e com a mesma trava do novo agente.
-const stop = spawnOn && config.inDocker ? new StopService({ onGone: (sid, provider) => provider === 'antigravity' && antigravity?.forget(sid) }) : undefined;
+// Encerrar pelo escritório: Claude Code/agy pelo auxiliar do host (Docker), OpenCode direto pela API (nos dois modos).
+const stop = spawnOn && (config.inDocker || opencode)
+  ? new StopService({
+      onGone: (sid, provider) => provider === 'antigravity' && antigravity?.forget(sid),
+      ...(opencode ? { opencode: (sid) => opencode.stopSession(sid) } : {}),
+    })
+  : undefined;
 // Ditado: no Docker quem transcreve é o auxiliar do host; no Node, o servidor, se achar o Whisper local.
 const whisper = config.messages && !config.inDocker ? findWhisper() : undefined;
 const dictation = config.messages

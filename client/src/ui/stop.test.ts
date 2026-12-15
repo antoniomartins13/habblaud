@@ -11,6 +11,7 @@ function agent(overrides: Partial<AgentInfo>): AgentInfo {
   } as AgentInfo;
 }
 const snap = { meta: { stop: true } } as unknown as OfficeSnapshot;
+const snapOc = { meta: { stop: true, stopOpencode: true } } as unknown as OfficeSnapshot;
 
 afterEach(() => setAccess(null));
 
@@ -25,5 +26,13 @@ describe('canStop (botão Encerrar)', () => {
     expect(canStop(agent({ provider: 'antigravity' }), false, snap)).toBe(false);
     setAccess({ remote: false, local: true, permissions: true, messages: true, terminal: true, spawn: false });
     expect(canStop(agent({ provider: 'antigravity' }), true, snap)).toBe(false);
+  });
+
+  it('OpenCode depende do meta.stopOpencode (a API dele), não do auxiliar do host', () => {
+    setAccess({ remote: false, local: true, permissions: true, messages: true, terminal: true, spawn: true });
+    expect(canStop(agent({ provider: 'opencode' }), true, snap)).toBe(false);
+    expect(canStop(agent({ provider: 'opencode' }), true, snapOc)).toBe(true);
+    expect(canStop(agent({ provider: 'opencode', pipelinePhase: 'dev' }), true, snapOc)).toBe(false);
+    expect(canStop(agent({ provider: 'opencode' }), false, snapOc)).toBe(false);
   });
 });

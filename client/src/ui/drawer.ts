@@ -782,7 +782,14 @@ class AgentView {
     this.ctx.invalidate();
     try {
       const r = await stopAgent(id);
-      setText(this.stopMsg, r.how === 'job' ? tr('Sessão encerrada. A conversa fica guardada (claude attach abre de novo).') : tr('Sessão encerrada. A conversa fica guardada (claude --resume).'));
+      setText(
+        this.stopMsg,
+        r.how === 'api'
+          ? tr('Sessão encerrada. A conversa fica guardada no OpenCode.')
+          : r.how === 'job'
+            ? tr('Sessão encerrada. A conversa fica guardada (claude attach abre de novo).')
+            : tr('Sessão encerrada. A conversa fica guardada (claude --resume).'),
+      );
     } catch (err) {
       setText(this.stopMsg, tr('Não deu para encerrar: {0}', [(err as Error).message]));
     } finally {
@@ -825,7 +832,7 @@ class AgentView {
               ? noTerminalHint(provider)
               : kind === 'ao vivo'
                 ? tr('Ver a conversa desta sessão como no {0}, ao vivo{1} (T)', [
-                    provider === 'codex' ? 'Codex' : tr('terminal do Claude Code'),
+                    provider === 'codex' ? 'Codex' : provider === 'opencode' ? 'OpenCode' : provider === 'antigravity' ? 'Antigravity' : tr('terminal do Claude Code'),
                     this.pty.enabled && ptyControllable(this.last) ? tr('; "Assumir daqui" continua nela aqui') : '',
                   ])
                 : kind === 'interativo'

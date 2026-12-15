@@ -23,19 +23,34 @@ const WAIT_MS = 90_000;
 const LAST_FOLDER_KEY = 'habblaud.spawn.folder';
 const LAST_PROVIDER_KEY = 'habblaud.spawn.provider';
 
-function readProviderPref(): 'claude' | 'agy' {
+/** Provedores do "Novo agente": Claude Code (segundo plano no computador), Antigravity (agy) e OpenCode (API). */
+export type SpawnProviderChoice = 'claude' | 'agy' | 'opencode';
+
+function readProviderPref(): SpawnProviderChoice {
   try {
     const v = localStorage.getItem(LAST_PROVIDER_KEY);
-    return v === 'claude' ? 'claude' : 'agy';
+    return v === 'claude' ? 'claude' : v === 'opencode' ? 'opencode' : 'agy';
   } catch {
     return 'agy';
   }
 }
 
-function writeProviderPref(p: 'claude' | 'agy'): void {
+function writeProviderPref(p: SpawnProviderChoice): void {
   try {
     localStorage.setItem(LAST_PROVIDER_KEY, p);
   } catch {}
+}
+
+/** O OpenCode está ligado no servidor? A fonte dele aparece em meta.sources quando HABBLAUD_OPENCODE_URL existe. */
+export function opencodeConfigured(snap: Pick<OfficeSnapshot, 'meta'> | null | undefined): boolean {
+  return !!snap?.meta.sources.some((s) => s.provider === 'opencode');
+}
+
+/** A dica embaixo da caixa muda com o provedor: quem começa a sessão e onde. */
+export function spawnHint(provider: SpawnProviderChoice): string {
+  if (provider === 'opencode') return tr('Cria a sessão no OpenCode, na pasta escolhida, e manda o pedido na hora; a conversa aparece no escritório.');
+  if (provider === 'agy') return tr('Começa na hora uma sessão do Antigravity (agy) no computador, na pasta escolhida; as permissões chegam aqui.');
+  return tr('Começa na hora uma sessão em segundo plano no computador, na pasta escolhida; as permissões chegam aqui.');
 }
 
 interface SpawnInfo {
@@ -141,13 +156,16 @@ export class SpawnPanel {
   private readonly dictate: DictationButton;
   private readonly submitBtn: HTMLButtonElement;
   private readonly status: HTMLElement;
+  private readonly hint: HTMLElement;
+  private readonly opencodeBtn: HTMLButtonElement;
+  private readonly providerBtns: Record<SpawnProviderChoice, HTMLButtonElement>;
   private anchor?: HTMLElement;
   private busy = false;
   private folders: FolderOption[] = [];
   private selected = '';
   private typing = false;
   private files: PendingFile[] = [];
-  private provider: 'claude' | 'agy' = readProviderPref();
+  private provider: SpawnProviderChoice = readProviderPref();
 
   constructor(private readonly ctx: UiContext) {
     this.folderList = h('div', { class: 'ui-spawn__folders', role: 'radiogroup', attrs: { 'aria-label': tr('Projetos recentes') } });
@@ -162,29 +180,22 @@ export class SpawnPanel {
       class: `ui-btn ui-spawn__provider-btn${this.provider === 'agy' ? ' is-on' : ''}`,
       type: 'button',
       text: 'Antigravity (agy)',
-      on: {
-        click: () => {
-          this.provider = 'agy';
-          writeProviderPref('agy');
-          agyBtn.classList.add('is-on');
-          claudeBtn.classList.remove('is-on');
-        },
-      },
+      on: { click: () => this.chooseProvider('agy') },
     });
     const claudeBtn = h('button', {
       class: `ui-btn ui-spawn__provider-btn${this.provider === 'claude' ? ' is-on' : ''}`,
       type: 'button',
       text: 'Claude Code',
-      on: {
-        click: () => {
-          this.provider = 'claude';
-          writeProviderPref('claude');
-          claudeBtn.classList.add('is-on');
-          agyBtn.classList.remove('is-on');
-        },
-      },
+      on: { click: () => this.chooseProvider('claude') },
     });
-    const providerRow = h('div', { class: 'ui-spawn__providers', role: 'group', attrs: { 'aria-label': tr('Provedor') } }, agyBtn, claudeBtn);
+    this.opencodeBtn = h('button', {
+      class: `ui-btn ui-spawn__provider-btn${this.provider === 'opencode' ? ' is-on' : ''}`,
+      type: 'button',
+      text: 'OpenCode',
+      on: { click: () => this.chooseProvider('opencode') },
+    });
+    this.providerBtns = { agy: agyBtn, claude: claudeBtn, opencode: this.opencodeBtn };
+    const providerRow = h('div', { class: 'ui-spawn__providers', role: 'group', attrs: { 'aria-label': tr('Provedor') } }, agyBtn, claudeBtn, this.opencodeBtn);
     this.prompt = h('textarea', {
       class: 'ui-rename__input ui-spawn__prompt',
       attrs: { id: 'ui-spawn-prompt', rows: 5, maxlength: SPAWN_PROMPT_MAX, placeholder: tr('O que o agente deve fazer (opcional)') },
@@ -232,6 +243,7 @@ export class SpawnPanel {
       this.renderFolders();
     });
     const close = iconButton(ICONS.close, tr('Fechar'), () => this.hide(), 'ui-icon-btn--sm');
+    this.hint = h('p', { class: 'ui-rename__hint ui-spawn__hint', text: spawnHint(this.provider) });
     this.el = h(
       'div',
       { class: 'ui-popover ui-spawn', role: 'dialog', tabIndex: -1, attrs: { 'aria-label': tr('Novo agente'), id: 'ui-spawn', popover: 'auto' } },
@@ -249,7 +261,7 @@ export class SpawnPanel {
         this.prompt,
         h('div', { class: 'ui-spawn__tools' }, this.dictate.el, attachBtn, this.fileInput),
         this.fileList,
-        h('p', { class: 'ui-rename__hint', text: tr('Começa na hora uma sessão em segundo plano no computador, na pasta escolhida; as permissões chegam aqui.') }),
+        this.hint,
         this.submitBtn,
         this.status,
       ),
@@ -271,6 +283,7 @@ export class SpawnPanel {
   toggle(anchor: HTMLElement): void {
     this.anchor = anchor;
     if (this.isOpen) return this.hide();
+    this.syncProviders();
     // Primeiro com o que o escritório já sabe; a lista do servidor (histórico) chega logo depois.
     if (!this.folders.length) this.setFolders(spawnFolders(this.ctx.store.snapshot).map((path) => ({ path, name: path.split(/[\\/]/).pop() || path, lastAt: 0 })));
     void this.loadFolders();
@@ -416,6 +429,24 @@ export class SpawnPanel {
     for (const f of [...this.files]) this.removeFile(f);
   }
 
+  /** Troca o provedor e guarda a escolha; o OpenCode só aparece quando o servidor dele está ligado. */
+  private chooseProvider(p: SpawnProviderChoice): void {
+    this.provider = p;
+    writeProviderPref(p);
+    this.syncProviders();
+  }
+
+  /** Estado dos botões e a dica, conforme o provedor escolhido e o OpenCode estar ligado. */
+  private syncProviders(): void {
+    const opencode = opencodeConfigured(this.ctx.store.snapshot);
+    if (!opencode && this.provider === 'opencode') this.provider = 'agy';
+    setHidden(this.opencodeBtn, !opencode);
+    for (const [p, btn] of Object.entries(this.providerBtns) as [SpawnProviderChoice, HTMLButtonElement][]) {
+      btn.classList.toggle('is-on', p === this.provider);
+    }
+    setText(this.hint, spawnHint(this.provider));
+  }
+
   private say(text: string, error = false): void {
     setText(this.status, text);
     this.status.classList.toggle('is-error', error);
@@ -439,7 +470,7 @@ export class SpawnPanel {
         });
         ids.push(r.id);
       }
-      this.say(tr('Começando no computador…'));
+      this.say(this.provider === 'opencode' ? tr('Criando a sessão no OpenCode…') : tr('Começando no computador…'));
       let info = await api<SpawnInfo>('/api/spawn', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -454,7 +485,9 @@ export class SpawnPanel {
         const running = info.how === 'cli';
         this.say(
           running
-            ? tr('Rodando: a sessão já começou no computador e aparece no escritório em instantes.')
+            ? this.provider === 'opencode'
+              ? tr('Rodando: a sessão já começou no OpenCode e aparece no escritório em instantes.')
+              : tr('Rodando: a sessão já começou no computador e aparece no escritório em instantes.')
             : info.note
               ? tr('Abri no app do Claude: aperte Enter lá para começar. Não rodou sozinho: {0}.', [info.note])
               : tr('Abri no app do Claude: aperte Enter lá para começar.'),

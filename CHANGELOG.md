@@ -21,8 +21,13 @@ do meio (0.**3**.0).
 
 ### Adicionado
 
-- **OpenCode no escritório, com o Habblaud no Docker.** O servidor do OpenCode (`opencode serve`) passa a ser ligado
-  pelo `npm run opencode:install`, que gera a senha local em `~/.habblaud/opencode-password`, grava a unit
+- **Terminal do OpenCode.** O botão de terminal do painel do agente mostra a conversa da sessão ao vivo (pedido,
+  raciocínio, texto e cada ferramenta com o resultado), lida das mensagens do servidor do OpenCode — sem transcript em
+  arquivo.
+- **Encerrar e novo agente no OpenCode.** "Encerrar" interrompe o turno e arquiva a sessão pela API do servidor (a
+  conversa fica guardada), sem depender do auxiliar do host. O "Novo agente" ganha o provedor OpenCode, que cria a
+  sessão na pasta escolhida e manda o pedido na hora, com os anexos em `data:` URL.
+- **OpenCode no escritório, com o Habblaud no Docker.** O servidor do OpenCode (`opencode serve`) passa a ser ligado  pelo `npm run opencode:install`, que gera a senha local em `~/.habblaud/opencode-password`, grava a unit
   `opencode-serve.service` do systemd de usuário e escuta no IP do docker0 (o container alcança como
   `host.docker.internal`; a porta não fica na rede local). O `npm run docker:up` detecta a senha, monta **só** esse
   arquivo (somente leitura) em `/opencode/opencode-password` e passa `HABBLAUD_OPENCODE_URL` e

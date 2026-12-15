@@ -12,11 +12,29 @@
 // depois, SEMPRE em par (num `finally`, inclusive num boot assíncrono). O Office conta os boots: enquanto alguma
 // fonte boota não há avisos e o feed fica guardado para sair em ordem cronológica no fim do último boot (uma fonte
 // que nunca chamasse endBoot calaria os avisos de todas).
-import type { Provider, RecentSession, SourceInfo } from '../../shared/types';
+import type { Provider, RecentSession, SourceInfo, TerminalEntry, TerminalInit } from '../../shared/types';
 import { errMsg, log } from '../log';
 import { HISTORY_LIMIT } from './history';
 import { createTerminalParser, type TerminalParser } from './terminal';
 import { tr } from '../../shared/i18n';
+
+/** O que mudou desde o último ciclo da conversa: `init` substitui tudo; `stop` = não há mais o que acompanhar. */
+export interface ConversationPoll {
+  init?: TerminalInit;
+  append?: TerminalEntry[];
+  stop?: boolean;
+}
+
+/**
+ * A conversa de um agente quando ela não vem de um transcript em arquivo (ex.: OpenCode, que a serve pela API). O
+ * terminal chama load() ao conectar e poll() a cada `intervalMs`; ambos podem ser assíncronos.
+ */
+export interface AgentConversation {
+  /** Ritmo do polling (padrão: o do terminal, ~400 ms). */
+  readonly intervalMs?: number;
+  load(): TerminalInit | Promise<TerminalInit>;
+  poll(): ConversationPoll | Promise<ConversationPoll>;
+}
 
 /** Uma fonte de agentes: observa as sessões abertas de uma ferramenta e alimenta o Office. */
 export interface AgentSource {
@@ -36,6 +54,11 @@ export interface AgentSource {
    * Ausente, ou undefined, = o do Claude Code (createTerminalParser).
    */
   terminalParser?(agentId: string): TerminalParser | undefined;
+  /**
+   * Conversa ao vivo de um agente desta fonte, quando não há transcript em arquivo (OpenCode): o terminal usa esta em
+   * vez do transcriptPathOf. Ausente = a fonte só lê arquivos.
+   */
+  conversation?(agentId: string): AgentConversation | undefined;
 }
 
 /** Todas as fontes de agentes ligadas, vistas como uma só. */
@@ -109,6 +132,15 @@ export class SourceSet {
   parserFor(agentId: string): TerminalParser {
     const owner = this.list.find((s) => s.transcriptPathOf(agentId) !== undefined);
     return owner?.terminalParser?.(agentId) ?? createTerminalParser();
+  }
+
+  /** A conversa ao vivo de um agente servida por uma fonte (OpenCode), se alguma a tiver. */
+  conversationOf(agentId: string): AgentConversation | undefined {
+    for (const s of this.list) {
+      const conv = s.conversation?.(agentId);
+      if (conv) return conv;
+    }
+    return undefined;
   }
 }
 

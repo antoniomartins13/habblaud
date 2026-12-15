@@ -22,9 +22,14 @@ function str(v: unknown): string | undefined {
   return typeof v === 'string' && v.trim() ? v.trim() : undefined;
 }
 
+/** Nome da ferramenta do OpenCode no vocabulário do Claude Code (Bash, Read, Edit...). */
+export function openCodeToolName(name: string): string {
+  return TOOL_NAMES[name] ?? name;
+}
+
 /** Descrição da chamada `name` (nome bruto do OpenCode) com a entrada `input`; `tool` é o nome normalizado. */
 export function describeOpenCodeTool(name: string, input: Record<string, unknown>): { desc: ActivityDescription; tool: string } {
-  const tool = TOOL_NAMES[name] ?? name;
+  const tool = openCodeToolName(name);
   if (tool === 'Agent') {
     const prompt = str(input.description) ?? str(input.prompt);
     return { desc: describeTool('Agent', { description: prompt ? truncate(prompt, 60) : undefined, subagent_type: input.subagent_type }), tool };

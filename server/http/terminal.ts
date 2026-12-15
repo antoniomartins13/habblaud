@@ -15,6 +15,7 @@ import { demoTerminalEntries } from '../../shared/demo/terminal';
 import type { Activity, AgentInfo, TerminalEntry, TerminalInit } from '../../shared/types';
 import { errMsg, log } from '../log';
 import type { Office } from '../model/office';
+import type { AgentConversation, ConversationPoll } from '../sources/source';
 import { FileTail } from '../sources/tail';
 import { createTerminalParser, type TerminalParser } from '../sources/terminal';
 import { sendJson } from './app';
@@ -49,6 +50,11 @@ export interface TerminalOptions {
    * = createParser.
    */
   parserFor?: (agentId: string) => TerminalParser | undefined;
+  /**
+   * Conversa servida pela fonte (SourceSet.conversationOf), para agentes sem transcript em arquivo (OpenCode). Quando
+   * ela existe, o terminal a usa em vez do transcriptPathOf.
+   */
+  conversationFor?: (agentId: string) => AgentConversation | undefined;
   /** Fábrica do parser padrão (testes); padrão: createTerminalParser (o do Claude Code). */
   createParser?: () => TerminalParser;
   /** Conversa fictícia dos agentes do demo (testes); padrão: demoTerminalEntries. */
@@ -69,12 +75,12 @@ interface PollResult {
   stop?: boolean;
 }
 
-/** De onde vem a conversa de uma conexão. */
+/** De onde vem a conversa de uma conexão. A fonte da API (OpenCode) responde de forma assíncrona. */
 interface ConversationSource {
   readonly intervalMs: number;
   /** Conversa recente, para o `init`. */
-  load(): TerminalInit;
-  poll(): PollResult;
+  load(): TerminalInit | Promise<TerminalInit>;
+  poll(): PollResult | Promise<PollResult>;
 }
 
 /** Passa as linhas pelo parser; uma linha que o faça falhar é pulada sem perder o resto do lote. */
@@ -151,8 +157,27 @@ class TranscriptSource implements ConversationSource {
   }
 }
 
-/** Agente do demo: conversa fictícia montada do título e das atividades simuladas. */
-class DemoSource implements ConversationSource {
+/** Conversa servida pela fonte (OpenCode): repassa load()/poll() dela, no ritmo que ela pede. */
+class LiveConversationSource implements ConversationSource {
+  readonly intervalMs: number;
+
+  constructor(
+    private readonly conv: AgentConversation,
+    fallbackIntervalMs: number,
+  ) {
+    this.intervalMs = conv.intervalMs ?? fallbackIntervalMs;
+  }
+
+  load(): TerminalInit | Promise<TerminalInit> {
+    return this.conv.load();
+  }
+
+  poll(): PollResult | Promise<PollResult> {
+    return this.conv.poll();
+  }
+}
+
+/** Agente do demo: conversa fictícia montada do título e das atividades simuladas. */class DemoSource implements ConversationSource {
   /** Ids da última lista gerada (o que o cliente já tem). */
   private sent = new Set<string>();
 
@@ -186,6 +211,8 @@ class DemoSource implements ConversationSource {
 interface Stream {
   res: ServerResponse;
   timer: ReturnType<typeof setInterval> | null;
+  /** Um poll em andamento (a fonte da API pode ser mais lenta que o intervalo). */
+  busy?: boolean;
 }
 
 export class TerminalStreams {
@@ -232,7 +259,7 @@ export class TerminalStreams {
   attach(req: IncomingMessage, res: ServerResponse, agentId: string): void {
     const source = this.sourceFor(agentId);
     if (typeof source === 'string') return sendJson(res, 404, { error: source });
-    this.serve(req, res, agentId, source);
+    void this.serve(req, res, agentId, source).catch((err) => log.warnOnce(`terminal-attach:${agentId}:${errMsg(err)}`, tr('Terminal de {0}: {1}', [agentId, errMsg(err)])));
   }
 
   /**
@@ -242,21 +269,22 @@ export class TerminalStreams {
    */
   attachSession(req: IncomingMessage, res: ServerResponse, streamId: string, path: string, createParser?: () => TerminalParser): void {
     const o = { transcriptPathOf: () => undefined, createParser: createParser ?? this.createParser, initTailBytes: this.initTailBytes, initEntries: this.initEntries };
-    this.serve(req, res, streamId, new TranscriptSource(streamId, path, o, this.sessionPollMs));
+    void this.serve(req, res, streamId, new TranscriptSource(streamId, path, o, this.sessionPollMs));
   }
 
   /** Limite de terminais, `init` e o stream SSE de uma fonte já escolhida. */
-  private serve(req: IncomingMessage, res: ServerResponse, id: string, source: ConversationSource): void {
+  private async serve(req: IncomingMessage, res: ServerResponse, id: string, source: ConversationSource): Promise<void> {
     if (this.streams.size >= this.maxStreams) {
       return sendJson(res, 429, { error: tr('terminais abertos demais (máximo de {0}); feche algum e tente de novo', [this.maxStreams]) });
     }
     let init: TerminalInit;
     try {
-      init = source.load();
+      init = await source.load();
     } catch (err) {
       log.warnOnce(`terminal-load:${id}:${errMsg(err)}`, tr('Terminal de {0}: não foi possível ler o transcript ({1}).', [id, errMsg(err)]));
       return sendJson(res, 500, { error: tr('não foi possível ler o transcript') });
     }
+    if (res.writableEnded || res.destroyed) return;
     req.socket.setTimeout(0);
     req.socket.setNoDelay(true);
     res.writeHead(200, {
@@ -269,7 +297,7 @@ export class TerminalStreams {
     const s: Stream = { res, timer: null };
     this.streams.add(s);
     this.write(s, frame('init', init));
-    s.timer = setInterval(() => this.pump(s, source, id), source.intervalMs);
+    s.timer = setInterval(() => void this.pump(s, source, id), source.intervalMs);
     s.timer.unref?.();
     const drop = () => this.drop(s);
     req.on('close', drop);
@@ -287,6 +315,9 @@ export class TerminalStreams {
   private sourceFor(agentId: string): ConversationSource | string {
     const office = this.opts.office;
     if (office.has(agentId)) {
+      // Conversa servida pela fonte (OpenCode): não há transcript em arquivo.
+      const conv = this.opts.conversationFor?.(agentId);
+      if (conv) return new LiveConversationSource(conv, this.pollMs);
       const path = this.opts.transcriptPathOf(agentId);
       if (!path) return tr('transcript do agente não encontrado');
       const parserFor = this.opts.parserFor;
@@ -301,14 +332,18 @@ export class TerminalStreams {
     return tr('agente não encontrado');
   }
 
-  private pump(s: Stream, source: ConversationSource, agentId: string): void {
+  private async pump(s: Stream, source: ConversationSource, agentId: string): Promise<void> {
+    if (s.busy || !this.streams.has(s)) return;
+    s.busy = true;
     let r: PollResult;
     try {
-      r = source.poll();
+      r = await source.poll();
     } catch (err) {
-      // Ex.: transcript sem permissão de leitura. Tenta de novo no próximo ciclo.
+      // Ex.: transcript sem permissão de leitura ou servidor do OpenCode fora do ar. Tenta de novo no próximo ciclo.
       log.warnOnce(`terminal:${agentId}:${errMsg(err)}`, tr('Terminal de {0}: {1}', [agentId, errMsg(err)]));
       return;
+    } finally {
+      s.busy = false;
     }
     if (r.init) this.write(s, frame('init', r.init));
     if (r.append?.length) this.write(s, frame('append', r.append));

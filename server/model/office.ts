@@ -65,6 +65,8 @@ export interface OfficeDeps {
   roomGroup?: (cwd: string) => RoomGroup | undefined;
   /** Encerrar pelo escritório (spawn/stop.ts): disponível agora? Ausente = recurso desligado. */
   stop?: () => boolean;
+  /** Encerrar sessões do OpenCode (a API do servidor dele): disponível agora? Ausente = desligado. */
+  stopOpencode?: () => boolean;
   /** Sala onde aparece cada pendência do runner (PipelineRoomGroups.roomForTask). */
   pendingRoom?: (p: PipelinePending) => string;
   /** Nomeia a sala com o título da sessão do agente principal quando não há apelido (HABBLAUD_ROOM_TITLES). */
@@ -1143,6 +1145,7 @@ export class Office {
         terminal: this.deps.terminal === true,
         messages: this.deps.messages !== undefined,
         ...(this.deps.stop ? { stop: this.deps.stop() } : {}),
+        ...(this.deps.stopOpencode ? { stopOpencode: this.deps.stopOpencode() } : {}),
         ...(orphanPending.length ? { pipeline: orphanPending } : {}),
         ...(ptys ? { pty: ptys.status } : {}),
         updates: this.deps.updates?.(),

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { ago, formatBytes, shortPath, spawnFolders } from './spawn';
+import { ago, formatBytes, opencodeConfigured, shortPath, spawnFolders, spawnHint } from './spawn';
 import { insertDictation, pickMimeType } from './dictation';
 
 describe('spawnFolders', () => {
@@ -30,6 +30,17 @@ describe('Novo agente: lista de projetos e anexos', () => {
     const now = 10_000_000;
     expect([ago(0, now), ago(now - 10_000, now), ago(now - 5 * 60_000, now), ago(now - 3 * 3_600_000, now), ago(now - 72 * 3_600_000, now)]).toEqual(['', 'agora', '5 min', '3 h', '3 d']);
     expect([formatBytes(900), formatBytes(2_048), formatBytes(3_500_000)]).toEqual(['900 B', '2 KB', '3,3 MB']);
+  });
+});
+
+describe('provedor do Novo agente', () => {
+  it('OpenCode só aparece quando a fonte dele está no snapshot; a dica muda com o provedor', () => {
+    expect(opencodeConfigured({ meta: { sources: [] } } as never)).toBe(false);
+    expect(opencodeConfigured({ meta: { sources: [{ label: 'opencode', provider: 'opencode', ok: true, sessions: 0 }] } } as never)).toBe(true);
+    expect(opencodeConfigured(null)).toBe(false);
+    expect(spawnHint('opencode')).toMatch(/OpenCode/);
+    expect(spawnHint('agy')).toMatch(/Antigravity/);
+    expect(spawnHint('claude')).toMatch(/segundo plano/);
   });
 });
 

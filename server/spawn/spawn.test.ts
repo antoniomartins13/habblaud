@@ -26,6 +26,8 @@ describe('novo agente: pedido e link', () => {
     expect(parseSpawn({ folder: '/a\0b' })).toHaveProperty('error');
     expect(parseSpawn({ folder: '/a', prompt: 'x'.repeat(8_001) })).toHaveProperty('error');
     expect(parseSpawn(null)).toHaveProperty('error');
+    expect(parseSpawn({ folder: '/a', provider: 'OpenCode' })).toMatchObject({ provider: 'opencode' });
+    expect(parseSpawn({ folder: '/a', provider: 'antigravity' })).toMatchObject({ provider: 'agy' });
   });
 
   it('o link do app do Claude leva pasta e pedido codificados (espaço como %20)', () => {
@@ -89,6 +91,46 @@ describe('SpawnService', () => {
     const s = new SpawnService({ opener: () => new Promise(() => {}), folderProblem: () => undefined });
     for (let i = 0; i < 5; i++) expect(s.submit({ folder: '/p', prompt: '' })).toHaveProperty('spawn');
     expect(s.submit({ folder: '/p', prompt: '' })).toMatchObject({ error: 'too-many' });
+  });
+
+  it('OpenCode: cria a sessão direto pela API (sem o auxiliar do host) e falha com o motivo do servidor', async () => {
+    const calls: Array<{ folder: string; prompt: string }> = [];
+    const s = new SpawnService({
+      newId: () => 'o1',
+      folderProblem: () => undefined,
+      opencode: async (req) => {
+        calls.push({ folder: req.folder, prompt: req.prompt });
+        return { ok: true, id: 'ses_nova' };
+      },
+    });
+    expect(s.available()).toBe(true);
+    expect(s.submit({ folder: '/p', prompt: 'oi', provider: 'opencode' })).toEqual({ spawn: { id: 'o1', folder: '/p', provider: 'opencode', status: 'sent' } });
+    await new Promise((ok) => setTimeout(ok, 0));
+    expect(s.get('o1')).toMatchObject({ status: 'opened', how: 'cli' });
+    expect(calls).toEqual([{ folder: '/p', prompt: 'oi' }]);
+
+    const bad = new SpawnService({ newId: () => 'o2', folderProblem: () => undefined, opencode: async () => ({ ok: false, error: 'o OpenCode recusou o pedido (HTTP 400): pasta' }) });
+    bad.submit({ folder: '/p', prompt: '', provider: 'opencode' });
+    await new Promise((ok) => setTimeout(ok, 0));
+    expect(bad.get('o2')).toMatchObject({ status: 'failed', error: 'o OpenCode recusou o pedido (HTTP 400): pasta' });
+
+    const boom = new SpawnService({
+      newId: () => 'o3',
+      folderProblem: () => undefined,
+      opencode: async () => {
+        throw new Error('ECONNREFUSED');
+      },
+    });
+    boom.submit({ folder: '/p', prompt: '', provider: 'opencode' });
+    await new Promise((ok) => setTimeout(ok, 0));
+    expect(boom.get('o3')?.error).toMatch(/ECONNREFUSED/);
+  });
+
+  it('OpenCode desligado: o provedor é recusado mesmo com o auxiliar do host no ar', () => {
+    const s = new SpawnService({ now: () => 1_000 });
+    s.poll();
+    expect(s.submit({ folder: '/p', prompt: '', provider: 'opencode' })).toMatchObject({ error: 'unavailable' });
+    expect(s.submit({ folder: '/p', prompt: '' })).toHaveProperty('spawn');
   });
 });
 

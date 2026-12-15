@@ -317,3 +317,66 @@ describe('conexão', () => {
     await until(() => h.agent(AGENT)?.status === 'offline', 'sessão ociosa sai', 3_000);
   });
 });
+
+describe('terminal, encerrar e novo agente', () => {
+  async function boot(): Promise<ReturnType<typeof harness>> {
+    const h = harness();
+    h.fake.sessions.set('ses_alfa', { id: 'ses_alfa', directory: '/projetos/alfa', title: 'Refatorar parser', created: Date.now() - 60_000, updated: Date.now() - 60_000 });
+    h.fake.active.add('ses_alfa');
+    await h.start();
+    await until(() => h.agent(AGENT)?.status === 'working', 'agente no escritório');
+    return h;
+  }
+
+  it('conversation(agentId) lê as mensagens da sessão; agente de fora, undefined', async () => {
+    const h = await boot();
+    const conv = h.source.conversation(AGENT);
+    expect(conv).toBeDefined();
+    expect(h.source.conversation('opencode:ses_fora')).toBeUndefined();
+    h.fake.addMessage('ses_alfa', { id: 'm1', type: 'user', time: { created: Date.now() }, text: 'Oi' });
+    expect((await conv!.load()).entries).toMatchObject([{ kind: 'user', id: 'oc:m1', text: 'Oi' }]);
+  });
+
+  it('stopSession interrompe o turno e arquiva (a conversa fica guardada); o agente sai do escritório', async () => {
+    const h = await boot();
+    expect(await h.source.stopSession('ses_alfa')).toEqual({ ok: true });
+    expect(h.fake.interrupted.has('ses_alfa')).toBe(true);
+    expect(h.fake.sessions.get('ses_alfa')?.archived).toBeTruthy();
+    await until(() => h.agent(AGENT)?.status === 'offline', 'agente sai do escritório');
+    // Archived (não deleted): a sessão continua no servidor.
+    expect(h.fake.sessions.has('ses_alfa')).toBe(true);
+  });
+
+  it('stopSession de sessão que já não existe: 404 vira o motivo (sem lançar)', async () => {
+    const h = await boot();
+    expect(await h.source.stopSession('ses_sumida')).toMatchObject({ ok: false, error: 'a sessão já não está aberta no OpenCode' });
+  });
+
+  it('startSession cria a sessão na pasta e manda o pedido (resume) com os anexos em data: URL', async () => {
+    const h = await boot();
+    const r = await h.source.startSession({
+      folder: '/projetos/nova',
+      prompt: 'Faça X\ncom calma',
+      attachments: [{ name: 'a.png', type: 'image/png', data: Buffer.from('png') }],
+    });
+    expect(r).toMatchObject({ ok: true });
+    const id = (r as { ok: true; id: string }).id;
+    expect(h.fake.sessions.get(id)).toMatchObject({ directory: '/projetos/nova', title: 'Faça X' });
+    const prompt = h.fake.requests.find((q) => q.path === `/api/session/${id}/prompt`);
+    expect(prompt?.method).toBe('POST');
+    expect(prompt?.body).toMatchObject({
+      text: 'Faça X\ncom calma',
+      resume: true,
+      files: [{ uri: 'data:image/png;base64,cG5n', name: 'a.png' }],
+    });
+  });
+
+  it('startSession sem pedido: só a sessão; com o servidor fora, devolve o erro em vez de lançar', async () => {
+    const h = await boot();
+    const r = await h.source.startSession({ folder: '/projetos/vazia', prompt: '   ' });
+    const id = (r as { ok: true; id: string }).id;
+    expect(h.fake.requests.some((q) => q.path === `/api/session/${id}/prompt`)).toBe(false);
+    await h.fake.stop();
+    expect(await h.source.startSession({ folder: '/projetos/x', prompt: 'oi' })).toMatchObject({ ok: false });
+  });
+});

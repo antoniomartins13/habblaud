@@ -1,6 +1,7 @@
-// "Encerrar" no painel do agente com o Habblaud no Docker (server/spawn/stop.ts): pede ao servidor, que deixa o
-// pedido para o auxiliar do host (npm run codex:bridge), e acompanha até ele confirmar. No modo Node quem encerra é
-// o terminal interativo (pty.ts), e este botão não aparece.
+// "Encerrar" no painel do agente: Claude Code e agy com o Habblaud no Docker (server/spawn/stop.ts) passam pelo auxiliar
+// do host (npm run codex:bridge); o OpenCode é encerrado direto pela API do servidor dele, nos dois modos. A página
+// acompanha até o pedido confirmar. No modo Node quem encerra o Claude Code é o terminal interativo (pty.ts), e o botão
+// não aparece para ele.
 import { tr } from '../../../shared/i18n';
 import type { AgentInfo, OfficeSnapshot } from '../../../shared/types';
 import { access } from '../net/access';
@@ -10,7 +11,7 @@ export interface StopInfo {
   id: string;
   sessionId: string;
   status: 'queued' | 'sent' | 'stopped' | 'failed';
-  how?: 'job' | 'signal';
+  how?: 'job' | 'signal' | 'api';
   error?: string;
 }
 
@@ -30,12 +31,13 @@ async function api<T>(path: string, init?: RequestInit): Promise<T> {
   return body;
 }
 
-/** O botão aparece para este agente? Sessão principal do Claude Code, viva, com o recurso ligado e liberado. */
+/** O botão aparece para este agente? Sessão principal viva (Claude Code, agy ou OpenCode), com o recurso ligado. */
 export function canStop(a: AgentInfo | null | undefined, live: boolean, snap: OfficeSnapshot | null | undefined): boolean {
   const provider = a ? providerOf(a) : undefined;
-  // Claude Code e agy; fase do runner do pipeline nunca (quem encerra é o pipeline).
-  return !!a && live && a.kind === 'main' && (provider === 'claude' || provider === 'antigravity') && !a.pipelinePhase
-    && snap?.meta.stop === true && access().spawn;
+  const stopOn = provider === 'opencode' ? snap?.meta.stopOpencode === true : snap?.meta.stop === true;
+  // Claude Code, agy e OpenCode; fase do runner do pipeline nunca (quem encerra é o pipeline).
+  return !!a && live && a.kind === 'main' && (provider === 'claude' || provider === 'antigravity' || provider === 'opencode') && !a.pipelinePhase
+    && stopOn && access().spawn;
 }
 
 /** Pede o encerramento e espera o resultado. Lança com o motivo quando não deu. */
@@ -50,7 +52,7 @@ export async function stopAgent(agentId: string, wait = (ms: number) => new Prom
     await wait(POLL_MS);
     info = await api<StopInfo>(`/api/stop/${encodeURIComponent(info.id)}`);
   }
-  if (info.status === 'failed') throw new Error(info.error ?? tr('o auxiliar não encerrou a sessão'));
-  if (info.status !== 'stopped') throw new Error(tr('o auxiliar do computador não confirmou'));
+  if (info.status === 'failed') throw new Error(info.error ?? tr('o Habblaud não encerrou a sessão'));
+  if (info.status !== 'stopped') throw new Error(tr('o computador não confirmou o encerramento'));
   return info;
 }

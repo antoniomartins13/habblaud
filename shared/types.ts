@@ -456,10 +456,13 @@ export interface OfficeSnapshot {
      */
     messages?: boolean;
     /**
-     * Encerrar sessões do Claude Code pelo escritório no Docker (POST /api/stop): true com o auxiliar do host
-     * (npm run codex:bridge) no ar. Ausente/false = indisponível (no modo Node, o "Encerrar" é o do terminal interativo).
+     * Encerrar sessões do Claude Code e do agy pelo escritório no Docker (POST /api/stop): true com o auxiliar do host
+     * (npm run codex:bridge) no ar. Ausente/false = indisponível (no modo Node, o "Encerrar" do Claude é o do terminal
+     * interativo).
      */
     stop?: boolean;
+    /** Encerrar sessões do OpenCode (POST /api/stop): true com o OpenCode ligado no servidor. Ausente = desligado. */
+    stopOpencode?: boolean;
     /** Pendências do runner do pipeline sem sala aberta no escritório (as outras vão em RoomInfo.pending). */
     pipeline?: PipelinePending[];
     /**

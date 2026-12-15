@@ -13,6 +13,7 @@ import { setQuiet } from '../log';
 import { NameStore } from '../model/names';
 import { Office } from '../model/office';
 import type { TerminalParser } from '../sources/terminal';
+import type { AgentConversation } from '../sources/source';
 import { ClaudeWatcher, encodeCwd } from '../sources/watcher';
 import { appendLines, L, tempDir, writeLines } from '../test/fixtures';
 import { createApiHandler } from './app';
@@ -414,6 +415,33 @@ describe('terminal: transporte', () => {
       writeLines(file, [line('a')]);
       await waitFor(() => expect(view(s)).toEqual(['a']));
       s.close();
+    } finally {
+      await env.close();
+    }
+  });
+
+  it('conversa servida pela fonte (OpenCode): load e poll assíncronos, sem transcript em arquivo', async () => {
+    let polls = 0;
+    const conv: AgentConversation = {
+      intervalMs: 15,
+      load: async () => {
+        await sleep(5);
+        return { agentId: MAIN, entries: [user('a')], truncated: false };
+      },
+      poll: async () => {
+        polls++;
+        return polls === 1 ? { append: [user('b')] } : { append: [] };
+      },
+    };
+    const env = await serve({ streams: { conversationFor: (id) => (id === MAIN ? conv : undefined) } });
+    try {
+      const s = await open(env.base, route(MAIN));
+      expect(s.status).toBe(200);
+      await waitFor(() => expect(inits(s)).toHaveLength(1));
+      expect(view(s)).toEqual(['a']);
+      await waitFor(() => expect(view(s)).toEqual(['a', 'b']));
+      s.close();
+      await waitFor(() => expect(env.terminals.size).toBe(0));
     } finally {
       await env.close();
     }

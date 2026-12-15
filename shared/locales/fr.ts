@@ -3703,7 +3703,6 @@ export const FR: Readonly<Record<string, string>> = {
   "Sessão encerrada. A conversa fica guardada (claude --resume).": "Session terminée. La conversation est conservée (claude --resume).",
   "sessão inválida": "session invalide",
   "sessões só são encerradas pelo próprio computador (http://localhost)": "les sessions ne se terminent que depuis cet ordinateur (http://localhost)",
-  "só dá para encerrar sessões principais do Claude Code ou do agy": "seules les sessions principales de Claude Code ou d'agy peuvent être terminées",
   "sessão do runner do pipeline: não é encerrada pelo escritório": "session du runner du pipeline : elle n'est pas terminée depuis le bureau",
   "sem acesso à lista de processos deste computador": "pas d'accès à la liste des processus de cet ordinateur",
   "o agy dessa conversa não está rodando neste computador": "l'agy de cette conversation ne tourne pas sur cet ordinateur",
@@ -4058,5 +4057,20 @@ export const FR: Readonly<Record<string, string>> = {
   "Chave do hook do Codex: monta {0} em {1}, somente leitura.": "Clé du hook Codex : monte {0} sur {1}, en lecture seule.",
   "Chave do hook do Codex com modo 0640: o usuário do container (uid {0}) é outro e a lê pelo grupo {1}.": "Clé du hook Codex en mode 0640 : l'utilisateur du conteneur (uid {0}) est un autre et la lit via le groupe {1}.",
   "  Codex {0} ({1}): {2}{3}": "  Codex {0} ({1}) : {2}{3}",
+
+  // OpenCode : terminal de la session, Terminer et Nouvel agent
+  "Sessão encerrada. A conversa fica guardada no OpenCode.": "Session terminée. La conversation est conservée dans OpenCode.",
+  "Cria a sessão no OpenCode, na pasta escolhida, e manda o pedido na hora; a conversa aparece no escritório.": "Crée la session dans OpenCode, dans le dossier choisi, et envoie la demande tout de suite ; la conversation apparaît dans le bureau.",
+  "Começa na hora uma sessão do Antigravity (agy) no computador, na pasta escolhida; as permissões chegam aqui.": "Lance tout de suite une session Antigravity (agy) sur l'ordinateur, dans le dossier choisi ; les permissions arrivent ici.",
+  "Começa na hora uma sessão em segundo plano no computador, na pasta escolhida; as permissões chegam aqui.": "Lance tout de suite une session en arrière-plan sur l'ordinateur, dans le dossier choisi ; les permissions arrivent ici.",
+  "Provedor": "Fournisseur",
+  "Criando a sessão no OpenCode…": "Création de la session dans OpenCode…",
+  "Rodando: a sessão já começou no OpenCode e aparece no escritório em instantes.": "En cours : la session a déjà démarré dans OpenCode et apparaît dans le bureau dans un instant.",
+  "só dá para encerrar sessões principais do Claude Code, do agy ou do OpenCode": "seules les sessions principales de Claude Code, d'agy ou d'OpenCode peuvent être terminées",
+  "o OpenCode não devolveu a sessão criada": "OpenCode n'a pas renvoyé la session créée",
+  "a sessão já não está aberta no OpenCode": "la session n'est plus ouverte dans OpenCode",
+  "o OpenCode recusou o pedido ({0}): {1}": "OpenCode a refusé la demande ({0}) : {1}",
+  "o OpenCode não respondeu ({0})": "OpenCode n'a pas répondu ({0})",
+  "o OpenCode não está ligado no servidor": "OpenCode n'est pas connecté au serveur",
 
 };

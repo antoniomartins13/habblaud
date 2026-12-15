@@ -8,6 +8,7 @@ import {
   emptyOfficeHint,
   fallbackShort,
   hasCodexPermission,
+  hasTerminal,
   isCodex,
   looksLikeCodexId,
   providerOf,
@@ -22,6 +23,11 @@ describe('ferramenta (Claude Code ou Codex)', () => {
     expect(isCodex({ provider: 'codex' })).toBe(true);
     expect(isCodex({ provider: 'claude' })).toBe(false);
     expect(isCodex(null)).toBe(false);
+  });
+
+  it('terminal do escritório: Claude Code, Codex, agy e OpenCode; os demais não', () => {
+    for (const p of ['claude', 'codex', 'antigravity', 'opencode'] as const) expect(hasTerminal(p), p).toBe(true);
+    for (const p of ['gemini', 'cursor'] as never[]) expect(hasTerminal(p), p).toBe(false);
   });
 
   it('id com cara de pasta do Codex (só quando a conta já não está no snapshot)', () => {
