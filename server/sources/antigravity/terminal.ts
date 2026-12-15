@@ -11,7 +11,7 @@
 // O transcript_full não corta nada (o transcript.jsonl corta e marca `truncated_fields`): os limites são os nossos.
 // Só lê: o arquivo traz o texto dos pedidos, então o terminal segue com a mesma trava do resto (acesso local, ou
 // `terminal` no acesso remoto) e mascara segredos como os outros.
-import { closeSync, openSync, readSync } from 'node:fs';
+import { closeSync, fstatSync, openSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 import { maskSecrets, truncate } from '../../../shared/activity';
 import { pipelinePhaseOf, type PipelinePhase } from '../../../shared/pipeline';
@@ -161,6 +161,49 @@ export function agyPipelinePhase(path: string, maxBytes = 256 * 1024): PipelineP
   } finally {
     if (fd !== undefined) closeSync(fd);
   }
+}
+
+/** Último passo gravado no transcript: só o tipo e o status (nunca o conteúdo). */
+export interface AgyLastStep {
+  type?: string;
+  status?: string;
+}
+
+/**
+ * O último passo do transcript, lendo só o fim do arquivo (`maxBytes`). Serve para ver se a conversa acabou numa ação
+ * cancelada: no headless (`-p`), uma ação negada (o "Finish" do Gemini 4 Neon, ou um comando fora das allow-rules)
+ * cancela a conversa e o agy grava um GENERIC com status CANCELED ou ERROR, sem mandar Stop nem PostToolUse (conferido
+ * no agy 1.5.31 em 15/12/2026). Última linha maior que `maxBytes` (resultado grande de ferramenta) ou arquivo ilegível:
+ * undefined.
+ */
+export function agyLastStep(path: string, maxBytes = 64 * 1024): AgyLastStep | undefined {
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, 'r');
+    const size = fstatSync(fd).size;
+    const len = Math.min(size, maxBytes);
+    if (!len) return undefined;
+    const buf = Buffer.alloc(len);
+    const n = readSync(fd, buf, 0, len, size - len);
+    const lines = buf.subarray(0, n).toString('utf8').split('\n');
+    while (lines.length && !lines[lines.length - 1]!.trim()) lines.pop();
+    // A primeira linha do pedaço pode estar cortada; só vale se o pedaço é o arquivo todo.
+    if (lines.length < (len < size ? 2 : 1)) return undefined;
+    const o = JSON.parse(lines[lines.length - 1]!) as Record<string, unknown>;
+    const out: AgyLastStep = {};
+    if (typeof o.type === 'string') out.type = o.type;
+    if (typeof o.status === 'string') out.status = o.status;
+    return out;
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+/** Passo final de uma conversa cortada por uma ação negada/cancelada (ver agyLastStep). */
+export function agyEndedOnCancel(step: AgyLastStep | undefined): boolean {
+  return step?.type === 'GENERIC' && (step.status === 'CANCELED' || step.status === 'ERROR');
 }
 
 /** Consumo lido do transcript: tokens das respostas do modelo e o modelo escolhido na sessão. */

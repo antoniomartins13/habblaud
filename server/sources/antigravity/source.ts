@@ -5,25 +5,38 @@
 // Presença: a conversa entra no primeiro evento (sala = workspacePaths[0]) e sai depois de 30 min sem evento (o agy
 // não tem hook de fim de sessão). Status: PreInvocation/PreToolUse/PostToolUse/PostInvocation = trabalhando (entre uma
 // passada do modelo e a próxima vêm PostInvocation e logo PreInvocation: não é ocioso); Stop (com fullyIdle) = ocioso.
+// Fim sem Stop: no headless (`-p`, o runner do pipeline), uma ação negada cancela a conversa e o processo sai sem mais
+// nenhum evento: nem PostToolUse, nem PostInvocation, nem Stop (agy 1.5.31, 15/12/2026). O Gemini 4 Neon entrega o
+// resultado pela ação `finish`, que o headless sempre nega; então toda fase do runner com ele acaba assim. Por isso,
+// parado num PreToolUse por SETTLE_MS: `finish` = concluiu (ocioso, "Concluiu"); outra ferramenta com o transcript
+// terminando num passo cancelado = concluiu com erro. Nos dois casos sai da sala em PIPELINE_IDLE_MS.
 // Atividade: o nome da ferramenta + o texto curto que o hook mandou (nunca o resto dos args nem a saída).
 import { existsSync } from 'node:fs';
-import { agyPipelinePhase, agyTranscriptPath, createAgyTerminalParser, scanAgyUsage, type AgyUsage } from './terminal';
+import { agyEndedOnCancel, agyLastStep, agyPipelinePhase, agyTranscriptPath, createAgyTerminalParser, scanAgyUsage, type AgyUsage } from './terminal';
 import type { TerminalParser } from '../terminal';
 import { readFileSync, statSync } from 'node:fs';
 import type { AgentStatus, SourceInfo } from '../../../shared/types';
+import { SPECIAL } from '../../../shared/activity';
+import { tr } from '../../../shared/i18n';
 import type { AccountsService } from '../../accounts/service';
 import { toEpochMs, usageFromAntigravity } from '../../accounts/usage';
 import { errMsg, log } from '../../log';
 import type { Office } from '../../model/office';
 import type { AgentSource } from '../source';
 import { describeAntigravityTool } from './activity';
-import { AG_EVENTS, CONVERSATION_ID_RE, type AntigravityEvent, type AntigravityLive } from './live';
+import { AG_EVENTS, CONVERSATION_ID_RE, type AgEventName, type AntigravityEvent, type AntigravityLive } from './live';
 
 /** Conversa sem nenhum evento há mais que isto sai do escritório. */
 export const PRESENCE_MS = 30 * 60_000;
 /** Sessão de fase do runner do pipeline (agy headless, uma passada só): ociosa por isto, já terminou e sai da sala. */
 export const PIPELINE_IDLE_MS = 2 * 60_000;
 const SWEEP_MS = 60_000;
+/** Parado num PreToolUse por isto sem nenhum evento: confere se a conversa acabou ali (ver o topo do arquivo). */
+export const SETTLE_MS = 10_000;
+/** De quanto em quanto tempo fazer essa conferência. */
+export const SETTLE_POLL_MS = 3_000;
+/** A ação com que o agy entrega o resultado (Gemini 4 Neon); no headless é sempre negada. */
+const FINISH_TOOL = 'finish';
 /** De quanto em quanto tempo conferir o arquivo das cotas (o número novo aparece em até 10 s). */
 export const USAGE_POLL_MS = 5_000;
 const ACCOUNT_ID = 'antigravity';
@@ -38,6 +51,8 @@ export interface AntigravitySourceOptions {
   now?: () => number;
   /** De quanto em quanto tempo varrer as conversas paradas (padrão 60 s). */
   sweepMs?: number;
+  /** De quanto em quanto tempo conferir as conversas paradas num PreToolUse (padrão 3 s). */
+  settlePollMs?: number;
   /** Arquivo das cotas gravado pelo statusline do agy (mod/habblaud-antigravity/statusline.mjs); sem ele, sem uso. */
   usageFile?: string;
   /** De quanto em quanto tempo conferir o arquivo das cotas (padrão 5 s). */
@@ -58,6 +73,11 @@ interface Tracker {
   inOffice: boolean;
   status: AgentStatus;
   lastEventAt: number;
+  /** Último evento e, se foi PreToolUse, a ferramenta (para ver a conversa que acabou sem Stop). */
+  lastEvent?: AgEventName;
+  lastTool?: string;
+  /** A conversa acabou sem Stop (ver settle): ociosa, sai da sala como fase do runner. Um evento novo desfaz. */
+  ended?: boolean;
   lastActivityId?: string;
   /** Leituras do transcript à procura da fase do runner (o arquivo pode ainda não existir no primeiro evento). */
   phaseTries?: number;
@@ -78,6 +98,7 @@ export class AntigravitySource implements AgentSource, AntigravityLive {
   private accountId = ACCOUNT_ID;
   private registered = false;
   private timer: ReturnType<typeof setInterval> | null = null;
+  private settleTimer: ReturnType<typeof setInterval> | null = null;
   private usageTimer: ReturnType<typeof setInterval> | null = null;
   private usageMtime = 0;
   private stopped = false;
@@ -90,6 +111,8 @@ export class AntigravitySource implements AgentSource, AntigravityLive {
   start(): void {
     this.timer = setInterval(() => this.sweep(), this.opts.sweepMs ?? SWEEP_MS);
     this.timer.unref?.();
+    this.settleTimer = setInterval(() => this.settle(), this.opts.settlePollMs ?? SETTLE_POLL_MS);
+    this.settleTimer.unref?.();
     if (this.opts.usageFile) {
       this.readUsage();
       this.usageTimer = setInterval(() => this.readUsage(), this.opts.usagePollMs ?? USAGE_POLL_MS);
@@ -100,8 +123,10 @@ export class AntigravitySource implements AgentSource, AntigravityLive {
   stop(): void {
     this.stopped = true;
     if (this.timer) clearInterval(this.timer);
+    if (this.settleTimer) clearInterval(this.settleTimer);
     if (this.usageTimer) clearInterval(this.usageTimer);
     this.timer = null;
+    this.settleTimer = null;
     this.usageTimer = null;
   }
 
@@ -195,6 +220,9 @@ export class AntigravitySource implements AgentSource, AntigravityLive {
       if (!t.inOffice) return false;
     }
     t.lastEventAt = now;
+    t.lastEvent = event.event;
+    t.lastTool = event.event === 'PreToolUse' && typeof event.tool?.name === 'string' ? event.tool.name.trim().toLowerCase() : undefined;
+    t.ended = false;
     this.readPhase(t);
     this.readConsumption(t, now);
 
@@ -272,13 +300,36 @@ export class AntigravitySource implements AgentSource, AntigravityLive {
     this.trackers.delete(key);
   }
 
+  /**
+   * Conversa parada num PreToolUse há SETTLE_MS que já acabou (o agy headless negou a ação e saiu sem Stop): ociosa.
+   * `finish` é a entrega normal do Gemini 4 Neon, então vira "Concluiu" (a transição working -> idle do Office);
+   * outra ferramenta só conta se o transcript terminar num passo cancelado (sem transcript, um comando longo parece
+   * igual) e vira "Concluiu com erro". Sem o transcript, `finish` basta.
+   */
+  private settle(): void {
+    if (this.stopped) return;
+    const now = this.now();
+    for (const t of this.trackers.values()) {
+      if (!t.inOffice || t.ended || t.status !== 'working' || t.lastEvent !== 'PreToolUse' || now - t.lastEventAt < SETTLE_MS) continue;
+      if (!this.opts.office.has(t.key)) continue;
+      const finish = t.lastTool === FINISH_TOOL;
+      if (!finish) {
+        const path = this.transcriptPathOf(t.key);
+        if (!path || !agyEndedOnCancel(agyLastStep(path))) continue;
+        this.opts.office.addActivity(t.key, { id: `${t.key}#ended:${t.lastEventAt}`, at: now, ...SPECIAL.turnFailed(undefined, tr('ação negada pelo agy: a conversa foi encerrada')) }, true);
+      }
+      t.ended = true;
+      this.setStatus(t, 'idle');
+    }
+  }
+
   /** Tira do escritório as conversas sem evento há PRESENCE_MS; a fase do runner que já ficou ociosa sai em
    *  PIPELINE_IDLE_MS (o processo do agy headless encerra no Stop e não volta: sem isso, a sala fica cheia de
    *  fantasmas por meia hora). */
   private sweep(): void {
     const now = this.now();
     for (const [key, t] of [...this.trackers]) {
-      const finishedPhase = t.status === 'idle' && !!this.opts.office.get(key)?.pipelinePhase;
+      const finishedPhase = t.status === 'idle' && (t.ended || !!this.opts.office.get(key)?.pipelinePhase);
       if (now - t.lastEventAt < (finishedPhase ? PIPELINE_IDLE_MS : PRESENCE_MS)) continue;
       if (t.inOffice) this.opts.office.closeMain(key);
       this.trackers.delete(key);
